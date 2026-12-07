@@ -33,8 +33,20 @@ where `N` increments with each local build on that date.
 ```text
 MemoryInspector.exe                 (inspect itself)
 MemoryInspector.exe --pid 12345     (inspect a running same-user process)
+MemoryInspector.exe --pid 12345 --observe 5
+MemoryInspector.exe --pid 12345 --observe
 MemoryInspector.exe --help
 ```
+
+`--observe <minutes>` samples module resident memory until the requested duration expires.
+`--observe` alone samples until the target PID exits. Both option names are case-insensitive.
+If `--observe <minutes>` is used and the PID exits before the window completes, observation
+stops immediately, the report is still exported, and `Observation Status: target exited`
+is recorded in the report. The report includes the elapsed time and samples collected before
+exit; no report is claimed to represent the full requested duration. Warning-only completion
+uses exit code `2`; collection/export failure uses exit code `1`.
+Observed peak totals include shared resident pages and remain sample-based, not lifetime
+historical peaks. Options may be specified in either order, for example `--observe 5 --pid 12345`.
 
 Find the PID in Task Manager's Details tab. Ownership is checked by comparing
 process-token user SIDs, not user names. No debug privilege is enabled; only
@@ -68,6 +80,7 @@ Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warni
 - `ModuleName`: module base filename. If the filename cannot be obtained, this is `Unavailable`.
 - `SizeMB`: PE image size reported by `GetModuleInformation`, in MB using 1,048,576 bytes per MB.
 - `ResidentWorkingSetMB`: estimated resident bytes from the module's image range currently reported by `QueryWorkingSetEx`, in MB. Shared pages are included; this is not private or exclusive memory usage.
+- `PeakResidentWorkingSetMB`: highest resident value observed by repeated `QueryWorkingSetEx` snapshots during collection, in MB. This is an observed collection peak, not a Windows lifetime historical peak.
 - `Company`: CompanyName value from Windows version resources, or `Unavailable` when no metadata is available.
 - `Version`: FileVersion value from Windows version resources, or `Unavailable` when no metadata is available.
 - `Path`: full executable or module path reported for the loaded module, or an empty value when unavailable.
@@ -83,6 +96,16 @@ file size, system commit limit, process memory counters, reserved/committed virt
 address space, full module/version metadata, summary counts, suspected modules
 with reasons, each module's PE image size and resident working-set bytes, modules
 ranked by resident working-set usage, CLR detection and module CSV.
+Memory Usage includes four classification totals: current and observed-peak resident
+working-set sums for `Potentially Injected Modules` and `Windows Hotpatch Modules`.
+During normal collection, peak values start with the initial module snapshot. With
+`--observe`, peak values are updated at one-second intervals for the requested duration
+or until the target exits. Windows does not expose a lifetime per-module resident peak;
+these values are observed collection peaks, not historical peaks. Shared pages are included, so these totals
+must not be interpreted as private or exclusive memory usage. A total is `0.0 MB`
+when no modules match the class and `Unavailable (see warnings)` when resident data
+could not be measured for a matching module.
+
 Memory values use MB = 1,048,576 bytes and one decimal place. CLR Version is the
 loaded runtime DLL's file version. Optional working-set page breakdown is not
 implemented.
@@ -92,8 +115,9 @@ implemented.
 ### Windows hotpatch classification
 
 Before the injected-module heuristics run, a module is classified as `WINDOWS HOTPATCH`
-when its module name contains `hotpatch`, or its path contains a hotpatch directory
-segment such as `\hotpatch\`, `\hotpatch-`, or `\hotpatch_`. Matching is case-insensitive.
+when its module name has the exact `_hotpatch.dll` suffix, or when it is under the Windows
+directory and contains `hotpatch` in the name or a hotpatch path segment such as
+`\hotpatch\`, `\hotpatch-`, or `\hotpatch_`. Matching is case-insensitive.
 Windows hotpatch modules are excluded from Rules A, B, and C and are reported as
 `WindowsHotpatch=true` in CSV output.
 
@@ -156,6 +180,7 @@ powershell -NoProfile -File Tests\RunTests.ps1 -Executable .\Release\MemoryInspe
 
 The integration test uses a unique directory under the OS temporary directory and
 removes only the files it creates. It validates Unicode paths, CSV/report agreement,
+observation option validation, PID exit handling, and early-exit report export.
 memory precision, image-size ordering, OS build reporting and explicit export errors.
 
 External-process tests use a same-user fixture with 64 MB of touched private memory.

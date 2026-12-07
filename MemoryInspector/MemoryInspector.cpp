@@ -86,6 +86,27 @@ namespace
         return result;
     }
 
+    std::uint64_t ParseMinutes(const std::wstring& text)
+    {
+        if (text.empty())
+            throw std::runtime_error("Observation duration must be a positive decimal number of minutes.");
+        std::uint64_t result = 0;
+        for (const auto c : text)
+        {
+            if (c < L'0' || c > L'9')
+                throw std::runtime_error("Observation duration must contain decimal digits only.");
+            const std::uint64_t digit = static_cast<std::uint64_t>(c - L'0');
+            if (result > ((std::numeric_limits<std::uint64_t>::max)() - digit) / 10)
+                throw std::runtime_error("Observation duration exceeds the supported range.");
+            result = result * 10 + digit;
+        }
+        if (!result)
+            throw std::runtime_error("Observation duration must be greater than zero minutes.");
+        if (result > (std::numeric_limits<std::uint64_t>::max)() / 60000)
+            throw std::runtime_error("Observation duration is too large.");
+        return result;
+    }
+
     void RequireRunning(HANDLE process)
     {
         const DWORD status = WaitForSingleObject(process, 0);
@@ -170,6 +191,7 @@ namespace
         std::uintptr_t base = 0;
         std::optional<DWORD> size;
         std::optional<std::uint64_t> residentBytes;
+        std::optional<std::uint64_t> peakResidentBytes;
         Version version;
         std::vector<std::wstring> reasons;
         bool microsoft = false;
@@ -243,11 +265,13 @@ namespace
         const auto name = Lower(module.name);
         const auto path = Lower(module.path);
         const bool withinWindows = !module.path.empty() && IsWithin(module.path, windows);
-        module.hotpatch = withinWindows && (
+        const bool hotpatchSuffix = name.size() >= 13 &&
+            name.compare(name.size() - 13, 13, L"_hotpatch.dll") == 0;
+        module.hotpatch = hotpatchSuffix || (withinWindows && (
             name.find(L"hotpatch") != std::wstring::npos ||
             path.find(L"\\hotpatch\\") != std::wstring::npos ||
             path.find(L"\\hotpatch-") != std::wstring::npos ||
-            path.find(L"\\hotpatch_") != std::wstring::npos);
+            path.find(L"\\hotpatch_") != std::wstring::npos));
         const auto company = Lower(module.version.company);
         if (module.hotpatch)
         {
@@ -281,7 +305,7 @@ namespace
     }
 
     std::optional<std::uint64_t> ReadResidentBytes(HANDLE process, const Module& module,
-        DWORD pageSize, std::vector<std::wstring>& warnings)
+        DWORD pageSize, std::vector<std::wstring>& warnings, bool reportFailures = true)
     {
         if (!module.size || !*module.size)
             return {};
@@ -305,7 +329,8 @@ namespace
 
             if (!QueryWorkingSetEx(process, pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))))
             {
-                warnings.push_back(module.name + L": " + ErrorText(L"QueryWorkingSetEx", GetLastError()));
+                if (reportFailures)
+                    warnings.push_back(module.name + L": " + ErrorText(L"QueryWorkingSetEx", GetLastError()));
                 return {};
             }
 
@@ -370,10 +395,12 @@ namespace
             {
                 module.size = info.SizeOfImage;
                 module.residentBytes = ReadResidentBytes(process, module, system.dwPageSize, warnings);
+                module.peakResidentBytes = module.residentBytes;
             }
             Classify(module, windows, application);
             modules.push_back(std::move(module));
         }
+
         return modules;
     }
 
@@ -494,6 +521,7 @@ namespace
             << module.base << std::dec << std::nouppercase << std::setfill(L' ')
             << L"\nSize: " << (module.size ? Mb(*module.size) + L" MB" : L"Unavailable (see warnings)")
             << L"\nResident In Working Set: " << (module.residentBytes ? Mb(*module.residentBytes) + L" MB" : L"Unavailable (see warnings)")
+            << L"\nPeak Resident In Working Set: " << (module.peakResidentBytes ? Mb(*module.peakResidentBytes) + L" MB" : L"Unavailable (see warnings)")
             << L"\nCompany: " << module.version.company
             << L"\nVersion: " << module.version.file << L"\nProduct: " << module.version.product << L"\n";
         for (const auto& reason : module.reasons)
@@ -573,18 +601,43 @@ int wmain(int argc, wchar_t* argv[])
     {
         if (argc == 2 && (OptionEquals(argv[1], L"--help") || OptionEquals(argv[1], L"/?")))
         {
-            PrintConsole(L"Usage: MemoryInspector.exe [--pid <PID>]\n"
+            PrintConsole(L"Usage: MemoryInspector.exe [--pid <PID>] [--observe [<minutes>]]\n"
                 L"Default: inspect this process. --pid: inspect a running process owned by the same user.\n"
+                L"--observe <minutes> samples until the duration expires; --observe alone samples until the PID exits.\n"
                 L"Use the x64 inspector for 64-bit targets. Reports are saved beside MemoryInspector.exe.\n");
             return 0;
         }
         DWORD targetPid = GetCurrentProcessId();
-        if (argc != 1)
+        bool pidSpecified = false;
+        bool observeEnabled = false;
+        std::optional<std::uint64_t> observeMinutes;
+        for (int i = 1; i < argc; ++i)
         {
-            if (argc != 3 || !OptionEquals(argv[1], L"--pid"))
-                throw std::runtime_error("Usage: MemoryInspector.exe [--pid <PID>]. Use --help for details.");
-            targetPid = ParsePid(argv[2]);
+            if (OptionEquals(argv[i], L"--pid"))
+            {
+                if (pidSpecified || i + 1 >= argc)
+                    throw std::runtime_error("Usage: MemoryInspector.exe [--pid <PID>] [--observe [<minutes>]]. Use --help for details.");
+                targetPid = ParsePid(argv[++i]);
+                pidSpecified = true;
+            }
+            else if (OptionEquals(argv[i], L"--observe"))
+            {
+                if (observeEnabled)
+                    throw std::runtime_error("--observe may be specified only once.");
+                observeEnabled = true;
+                if (i + 1 < argc && !OptionEquals(argv[i + 1], L"--pid") &&
+                    std::wstring(argv[i + 1]).find(L"--") != 0)
+                    observeMinutes = ParseMinutes(argv[++i]);
+            }
+            else
+            {
+                throw std::runtime_error("Usage: MemoryInspector.exe [--pid <PID>] [--observe [<minutes>]]. Use --help for details.");
+            }
         }
+        if (!pidSpecified && observeEnabled)
+            throw std::runtime_error("--observe requires --pid. Use --help for details.");
+        if (!pidSpecified)
+            targetPid = GetCurrentProcessId();
         Handle target(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, targetPid));
         if (!target.value)
             Fail(L"OpenProcess (target must be running and accessible to this user)");
@@ -637,14 +690,163 @@ int wmain(int argc, wchar_t* argv[])
             sizeof(counters)))
             Fail(L"GetProcessMemoryInfo");
         const AddressSpace addressSpace = ReadAddressSpace(target.value, architecture);
-        const auto modules = ReadModules(target.value, architecture, windows, application, warnings);
-        RequireRunning(target.value);
+        std::vector<Module> modules = ReadModules(target.value, architecture, windows, application, warnings);
+
+        std::uint64_t injectedPeakResidentBytes = 0;
+        std::uint64_t hotpatchPeakResidentBytes = 0;
+        bool injectedPeakResidentAvailable = true;
+        bool hotpatchPeakResidentAvailable = true;
+        for (const auto& module : modules)
+        {
+            if (!module.reasons.empty())
+            {
+                if (module.residentBytes)
+                    injectedPeakResidentBytes += *module.residentBytes;
+                else
+                    injectedPeakResidentAvailable = false;
+            }
+            if (module.hotpatch)
+            {
+                if (module.residentBytes)
+                    hotpatchPeakResidentBytes += *module.residentBytes;
+                else
+                    hotpatchPeakResidentAvailable = false;
+            }
+        }
+
+        bool targetExited = false;
+        bool observationTimedOut = false;
+        std::uint64_t observationSampleCount = observeEnabled ? 1 : 0;
+        ULONGLONG observationElapsedMilliseconds = 0;
+        const ULONGLONG observationStart = observeEnabled ? GetTickCount64() : 0;
+        const ULONGLONG observationDurationMilliseconds = observeMinutes ?
+            (*observeMinutes * 60000) : 0;
+
+        if (observeEnabled)
+        {
+            for (;;)
+            {
+                const DWORD waitStatus = WaitForSingleObject(target.value, 1000);
+                if (waitStatus == WAIT_FAILED)
+                    Fail(L"WaitForSingleObject(observation)");
+                if (waitStatus == WAIT_OBJECT_0)
+                {
+                    targetExited = true;
+                    warnings.push_back(L"The target process exited during observation.");
+                    break;
+                }
+
+                observationElapsedMilliseconds = GetTickCount64() - observationStart;
+                if (observeMinutes && observationElapsedMilliseconds >= observationDurationMilliseconds)
+                {
+                    observationTimedOut = true;
+                    break;
+                }
+
+                std::vector<Module> observed;
+                try
+                {
+                    observed = ReadModules(target.value, architecture, windows, application, warnings);
+                }
+                catch (const std::exception&)
+                {
+                    const DWORD status = WaitForSingleObject(target.value, 0);
+                    if (status == WAIT_OBJECT_0)
+                    {
+                        targetExited = true;
+                        warnings.push_back(L"The target process exited during observation.");
+                        break;
+                    }
+                    throw;
+                }
+
+                for (auto& module : observed)
+                {
+                    for (const auto& previous : modules)
+                    {
+                        if (module.base == previous.base && module.path == previous.path)
+                        {
+                            if (!module.peakResidentBytes ||
+                                (previous.peakResidentBytes && *previous.peakResidentBytes > *module.peakResidentBytes))
+                                module.peakResidentBytes = previous.peakResidentBytes;
+                            break;
+                        }
+                    }
+                }
+                modules = std::move(observed);
+
+                std::uint64_t sampleInjectedResidentBytes = 0;
+                std::uint64_t sampleHotpatchResidentBytes = 0;
+                bool sampleInjectedAvailable = true;
+                bool sampleHotpatchAvailable = true;
+                for (const auto& module : modules)
+                {
+                    if (!module.reasons.empty())
+                    {
+                        if (module.residentBytes)
+                            sampleInjectedResidentBytes += *module.residentBytes;
+                        else
+                            sampleInjectedAvailable = false;
+                    }
+                    if (module.hotpatch)
+                    {
+                        if (module.residentBytes)
+                            sampleHotpatchResidentBytes += *module.residentBytes;
+                        else
+                            sampleHotpatchAvailable = false;
+                    }
+                }
+                if (sampleInjectedAvailable && sampleInjectedResidentBytes > injectedPeakResidentBytes)
+                    injectedPeakResidentBytes = sampleInjectedResidentBytes;
+                if (sampleHotpatchAvailable && sampleHotpatchResidentBytes > hotpatchPeakResidentBytes)
+                    hotpatchPeakResidentBytes = sampleHotpatchResidentBytes;
+                if (!sampleInjectedAvailable)
+                    injectedPeakResidentAvailable = false;
+                if (!sampleHotpatchAvailable)
+                    hotpatchPeakResidentAvailable = false;
+
+                ++observationSampleCount;
+            }
+            observationElapsedMilliseconds = targetExited ? GetTickCount64() - observationStart :
+                (observeMinutes ? observationDurationMilliseconds : observationElapsedMilliseconds);
+        }
+        else
+        {
+            RequireRunning(target.value);
+        }
         const auto microsoftCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return module.microsoft; });
         const auto injectedCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return !module.reasons.empty(); });
         const auto hotpatchCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return module.hotpatch; });
+
+        std::uint64_t injectedResidentBytes = 0;
+        std::uint64_t hotpatchResidentBytes = 0;
+        bool injectedResidentAvailable = true;
+        bool hotpatchResidentAvailable = true;
+        bool hasInjected = false;
+        bool hasHotpatch = false;
+        for (const auto& module : modules)
+        {
+            if (!module.reasons.empty())
+            {
+                hasInjected = true;
+                if (module.residentBytes)
+                    injectedResidentBytes += *module.residentBytes;
+                else
+                    injectedResidentAvailable = false;
+            }
+            if (module.hotpatch)
+            {
+                hasHotpatch = true;
+                if (module.residentBytes)
+                    hotpatchResidentBytes += *module.residentBytes;
+                else
+                    hotpatchResidentAvailable = false;
+            }
+        }
+
         SYSTEMTIME now{};
         GetLocalTime(&now);
         wchar_t timestamp[32]{};
@@ -659,7 +861,16 @@ int wmain(int argc, wchar_t* argv[])
         report.imbue(std::locale::classic());
         report << L"Memory Inspector\nCaptured (local time): " << timestamp
             << L"\nScope: " << (targetPid == GetCurrentProcessId() ? L"current process" : L"external same-user process")
-            << L"\nInspector Architecture: " << sizeof(void*) * 8 << L"-bit\n\n"
+            << L"\nInspector Architecture: " << sizeof(void*) * 8 << L"-bit"
+            << (observeEnabled ?
+                (L"\nObservation Mode: enabled\nObservation Duration: " +
+                    (observeMinutes ? std::to_wstring(*observeMinutes) + L" minute(s)" : L"until target exit") +
+                    L"\nObservation Status: " +
+                    (targetExited ? L"target exited" : (observationTimedOut ? L"duration completed" : L"completed")) +
+                    L"\nObservation Samples: " + std::to_wstring(observationSampleCount) +
+                    L"\nObservation Elapsed: " + std::to_wstring(observationElapsedMilliseconds / 1000) + L" seconds") :
+                L"")
+            << L"\n\n"
             << L"Environment\n-----------\nComputer Name: " << machine
             << L"\nUser Name: " << identity.user << L"\nDomain: " << identity.domain
             << L"\nProcess Integrity Level: " << identity.integrity << L"\nOperating System: " << osVersion
@@ -674,7 +885,16 @@ int wmain(int argc, wchar_t* argv[])
             << L"Memory Usage\n------------\nWorking Set: " << Mb(counters.WorkingSetSize)
             << L" MB\nPeak Working Set: " << Mb(counters.PeakWorkingSetSize)
             << L" MB\nPrivate Bytes: " << Mb(counters.PrivateUsage)
-            << L" MB\nPagefile Usage: " << Mb(counters.PagefileUsage)
+            << L" MB\nMemory used by Potentially Injected Modules: "
+            << (!hasInjected ? L"0.0 MB" : (injectedResidentAvailable ? Mb(injectedResidentBytes) + L" MB" : L"Unavailable (see warnings)"))
+            << L"\nMemory used by Windows Hotpatch Modules: "
+            << (!hasHotpatch ? L"0.0 MB" : (hotpatchResidentAvailable ? Mb(hotpatchResidentBytes) + L" MB" : L"Unavailable (see warnings)"))
+            << L"\nPeak Memory used by Potentially Injected Modules: "
+            << (!hasInjected ? L"0.0 MB" : (injectedPeakResidentAvailable ? Mb(injectedPeakResidentBytes) + L" MB" : L"Unavailable (see warnings)"))
+            << L"\nPeak Memory used by Windows Hotpatch Modules: "
+            << (!hasHotpatch ? L"0.0 MB" : (hotpatchPeakResidentAvailable ? Mb(hotpatchPeakResidentBytes) + L" MB" : L"Unavailable (see warnings)"))
+            << L"\nNote: Classification totals use resident working-set bytes and include shared pages; they are not private or exclusive memory.\n"
+            << L"Pagefile Usage: " << Mb(counters.PagefileUsage)
             << L" MB\nPeak Pagefile Usage: " << Mb(counters.PeakPagefileUsage)
             << L" MB\nVirtual Size: " << Mb(addressSpace.reserved + addressSpace.committed)
             << L" MB\nVirtual Committed: " << Mb(addressSpace.committed)
@@ -743,10 +963,11 @@ int wmain(int argc, wchar_t* argv[])
         PrintConsole(text);
         std::wostringstream csv;
         csv.imbue(std::locale::classic());
-        csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected\r\n";
+        csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,PeakResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected\r\n";
         for (const auto& module : modules)
             csv << CsvField(module.name) << L"," << (module.size ? Mb(*module.size) : L"")
                 << L"," << (module.residentBytes ? Mb(*module.residentBytes) : L"")
+                << L"," << (module.peakResidentBytes ? Mb(*module.peakResidentBytes) : L"")
                 << L"," << CsvField(module.version.company)
                 << L"," << CsvField(module.version.file) << L"," << CsvField(module.path) << L","
                 << (module.hotpatch ? L"true" : L"false") << L","

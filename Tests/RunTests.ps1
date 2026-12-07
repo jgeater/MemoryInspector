@@ -59,8 +59,8 @@ try {
 	}
 	$osBuild = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
 	Assert-True ($text.Contains("OS Build: $osBuild")) 'OS version manifest did not report the real OS build'
-	foreach ($label in @('Physical RAM', 'System Commit Limit', 'Working Set', 'Peak Working Set', 'Private Bytes', 'Pagefile Usage', 'Peak Pagefile Usage', 'Virtual Size', 'Virtual Committed', 'Virtual Reserved', 'Paged Pool', 'Non-Paged Pool')) {
-		Assert-True ([regex]::IsMatch($text, "(?m)^${label}: \d+\.\d MB\r?$")) ("Memory format: $label")
+	foreach ($label in @('Physical RAM', 'System Commit Limit', 'Working Set', 'Peak Working Set', 'Private Bytes', 'Memory used by Potentially Injected Modules', 'Memory used by Windows Hotpatch Modules', 'Peak Memory used by Potentially Injected Modules', 'Peak Memory used by Windows Hotpatch Modules', 'Pagefile Usage', 'Peak Pagefile Usage', 'Virtual Size', 'Virtual Committed', 'Virtual Reserved', 'Paged Pool', 'Non-Paged Pool')) {
+		Assert-True ([regex]::IsMatch($text, "(?m)^${label}: (?:\d+\.\d MB|Unavailable \(see warnings\))\r?$")) ("Memory format: $label")
 	}
 	$total = [int][regex]::Match($text, 'Total Modules: (\d+)').Groups[1].Value
 	$microsoft = [int][regex]::Match($text, 'Microsoft Modules: (\d+)').Groups[1].Value
@@ -72,7 +72,7 @@ try {
 	$csvPath = Join-Path $directory ("Modules_{0}.csv" -f $reportedPid)
 	$rows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8)
 	Assert-True ($rows.Count -eq $total) 'CSV module count disagrees with report'
-	Assert-True (($rows[0].PSObject.Properties.Name -join ',') -eq 'ModuleName,SizeMB,ResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected') 'CSV columns differ from specification'
+	Assert-True (($rows[0].PSObject.Properties.Name -join ',') -eq 'ModuleName,SizeMB,ResidentWorkingSetMB,PeakResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected') 'CSV columns differ from specification'
 	Assert-True (@($rows | Where-Object { $_.SuspectedInjected -eq 'true' }).Count -eq $injected) 'CSV suspected count disagrees with report'
 	$full = ($text -split 'Full Module List\r?\n-+\r?\n', 2)[1]
 	$full = ($full -split 'Potentially Injected Modules\r?\n', 2)[0]

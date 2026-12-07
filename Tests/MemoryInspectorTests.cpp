@@ -29,6 +29,14 @@ int main()
 		Check(ParsePid(L"00042") == 42, "Leading-zero PID");
 		Check(ParsePid(L"4294967295") == (std::numeric_limits<DWORD>::max)(), "Maximum PID");
 		Check(OptionEquals(L"--PID", L"--pid"), "Case-insensitive option compare");
+		Check(ParseMinutes(L"5") == 5, "Observation duration minutes");
+		for (const auto invalid : { L"", L"0", L"-1", L"1.5", L"12x" })
+		{
+			bool rejected = false;
+			try { ParseMinutes(invalid); }
+			catch (const std::runtime_error&) { rejected = true; }
+			Check(rejected, "Invalid observation duration rejected");
+		}
 		for (const auto invalid : { L"", L"0", L"-1", L"+1", L"12x", L" 12", L"12 ", L"4294967296" })
 		{
 			bool rejected = false;
@@ -71,6 +79,8 @@ int main()
 		const auto hotpatch = Candidate(L"ntdll_hotpatch.dll", L"C:\\Windows\\Hotpatch\\ntdll_hotpatch.dll", L"Microsoft Corporation");
 		Check(hotpatch.hotpatch, "Windows hotpatch module detected");
 		Check(hotpatch.reasons.empty(), "Hotpatch module excluded from injected heuristics");
+		const auto hotpatchSuffix = Candidate(L"kernelbase_hotpatch.dll", L"C:\\Windows\\System32\\kernelbase_hotpatch.dll", L"Microsoft Corporation");
+		Check(hotpatchSuffix.hotpatch, "*_hotpatch.dll suffix detected");
 		Check(!Candidate(L"unknown.dll", L"", L"Unavailable").microsoft, "Missing company classification");
 		Check(Candidate(L"agent.dll", L"C:\\Windows\\agent.dll", L"MICROSOFT CORPORATION").microsoft, "Case-insensitive Microsoft classification");
 		Check(CsvField(L"a,\"b\"\r\nc") == L"\"a,\"\"b\"\"\r\nc\"", "CSV escaping");

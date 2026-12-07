@@ -49,7 +49,7 @@ try {
 	Copy-Item -LiteralPath $inspectorSource -Destination $inspectorPath
 	$help = Invoke-Inspector '--help'
 	Assert-True ($help.ExitCode -eq 0 -and $help.Output.Contains('--pid <PID>')) 'Help output'
-	foreach ($invalid in @('--pid', '--pid 0', '--pid -1', '--pid 12x', '--pid 4294967296', '--unknown', '--pid 1 extra')) {
+	foreach ($invalid in @('--pid', '--pid 0', '--pid -1', '--pid 12x', '--pid 4294967296', '--unknown', '--pid 1 extra', '--observe', '--observe 0', '--observe 12x', '--observe 1 extra')) {
 		$bad = Invoke-Inspector $invalid
 		Assert-True ($bad.ExitCode -eq 1 -and $bad.ErrorOutput.Contains('MemoryInspector error:')) ("Invalid arguments: $invalid")
 	}
