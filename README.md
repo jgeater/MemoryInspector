@@ -63,17 +63,39 @@ final placement, and an unsuccessful CSV commit removes the report from that
 export attempt. Errors are reported explicitly; no fallback output directory is used.
 Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warnings.
 
+### `Modules_<PID>.csv` column definitions
+
+- `ModuleName`: module base filename. If the filename cannot be obtained, this is `Unavailable`.
+- `SizeMB`: PE image size reported by `GetModuleInformation`, in MB using 1,048,576 bytes per MB.
+- `ResidentWorkingSetMB`: estimated resident bytes from the module's image range currently reported by `QueryWorkingSetEx`, in MB. Shared pages are included; this is not private or exclusive memory usage.
+- `Company`: CompanyName value from Windows version resources, or `Unavailable` when no metadata is available.
+- `Version`: FileVersion value from Windows version resources, or `Unavailable` when no metadata is available.
+- `Path`: full executable or module path reported for the loaded module, or an empty value when unavailable.
+- `WindowsHotpatch`: `true` when the module name or path contains recognized Windows hotpatch indicators; otherwise `false`.
+- `SuspectedInjected`: `true` when any configured Rule A, B, or C matches; otherwise `false`. Hotpatch modules always have `SuspectedInjected=false`.
+
+Resident working-set values can change as Windows trims pages or modules load/unload. Blank `SizeMB` or `ResidentWorkingSetMB` values indicate metadata or measurement was unavailable.
+
 ## Included data
 
 Environment, process identity/integrity, OS build, physical RAM, configured page
 file size, system commit limit, process memory counters, reserved/committed virtual
 address space, full module/version metadata, summary counts, suspected modules
-with reasons, all modules ranked by image size, CLR detection and module CSV.
+with reasons, each module's PE image size and resident working-set bytes, modules
+ranked by resident working-set usage, CLR detection and module CSV.
 Memory values use MB = 1,048,576 bytes and one decimal place. CLR Version is the
 loaded runtime DLL's file version. Optional working-set page breakdown is not
 implemented.
 
 ## Interpretation and limitations
+
+### Windows hotpatch classification
+
+Before the injected-module heuristics run, a module is classified as `WINDOWS HOTPATCH`
+when its module name contains `hotpatch`, or its path contains a hotpatch directory
+segment such as `\hotpatch\`, `\hotpatch-`, or `\hotpatch_`. Matching is case-insensitive.
+Windows hotpatch modules are excluded from Rules A, B, and C and are reported as
+`WindowsHotpatch=true` in CSV output.
 
 ### `POTENTIALLY INJECTED` flagging rules
 
@@ -98,9 +120,14 @@ A flag does NOT prove injection, malicious behavior or memory-usage causation.
 Legitimate plug-ins can be flagged; software without matching paths/names/company
 metadata can be missed. Only normally loaded modules visible to PSAPI are listed;
 manual mappings, data-file loads and activity in other processes are not detected.
-DLL image sizes are not resident/private memory and must not be summed as process
-memory consumption. Pagefile Usage is process commit charge, not disk page-file
-occupancy. Page File Size is the sum of configured paging files; GlobalMemoryStatusEx
+DLL `Size` is the PE image size, not resident/private memory. `Resident In Working Set`
+is the number of pages in the module's image range reported by `QueryWorkingSetEx` as
+currently resident in this process. Shared pages are included in this value and may
+also be counted for other processes; it is not exclusive/private memory usage and
+must not be summed as process-private consumption. Module resident usage can change
+as Windows trims pages or loads/unloads modules. Pagefile Usage is process commit
+charge, not disk page-file occupancy. Page File Size is the sum of configured paging
+files; GlobalMemoryStatusEx
 TotalPageFile is shown separately as System Commit Limit.
 
 Counters and module lists are sequential, not an atomic snapshot. In self mode,

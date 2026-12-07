@@ -169,9 +169,11 @@ namespace
         std::wstring path;
         std::uintptr_t base = 0;
         std::optional<DWORD> size;
+        std::optional<std::uint64_t> residentBytes;
         Version version;
         std::vector<std::wstring> reasons;
         bool microsoft = false;
+        bool hotpatch = false;
     };
 
     Version ReadVersion(const std::wstring& path, std::vector<std::wstring>& warnings)
@@ -238,9 +240,22 @@ namespace
 
     void Classify(Module& module, const std::wstring& windows, const std::wstring& application)
     {
+        const auto name = Lower(module.name);
+        const auto path = Lower(module.path);
+        const bool withinWindows = !module.path.empty() && IsWithin(module.path, windows);
+        module.hotpatch = withinWindows && (
+            name.find(L"hotpatch") != std::wstring::npos ||
+            path.find(L"\\hotpatch\\") != std::wstring::npos ||
+            path.find(L"\\hotpatch-") != std::wstring::npos ||
+            path.find(L"\\hotpatch_") != std::wstring::npos);
+        const auto company = Lower(module.version.company);
+        if (module.hotpatch)
+        {
+            module.microsoft = company.find(L"microsoft") != std::wstring::npos;
+            return;
+        }
         if (!module.path.empty() && !IsWithin(module.path, windows) && !IsWithin(module.path, application))
             module.reasons.push_back(L"Rule A: outside Windows and application directories");
-        const auto company = Lower(module.version.company);
         const wchar_t* vendors[] = { L"crowdstrike", L"sentinelone", L"tanium", L"nexthink",
             L"datadog", L"dynatrace", L"appdynamics", L"cisco", L"vmware", L"citrix",
             L"beyondtrust", L"microsoft defender" };
@@ -252,7 +267,6 @@ namespace
                 break;
             }
         }
-        const auto name = Lower(module.name);
         const wchar_t* patterns[] = { L"sense", L"crowd", L"falcon", L"sentinel", L"tanium",
             L"dtrace", L"appd", L"ddog", L"nexthink" };
         for (const auto pattern : patterns)
@@ -264,6 +278,43 @@ namespace
             }
         }
         module.microsoft = company.find(L"microsoft") != std::wstring::npos;
+    }
+
+    std::optional<std::uint64_t> ReadResidentBytes(HANDLE process, const Module& module,
+        DWORD pageSize, std::vector<std::wstring>& warnings)
+    {
+        if (!module.size || !*module.size)
+            return {};
+
+        const std::uint64_t imageSize = *module.size;
+        const std::uint64_t pageCount = (imageSize + pageSize - 1) / pageSize;
+        std::uint64_t residentBytes = 0;
+        constexpr DWORD batchSize = 1024;
+
+        for (std::uint64_t pageOffset = 0; pageOffset < pageCount; pageOffset += batchSize)
+        {
+            const DWORD count = static_cast<DWORD>((std::min)(std::uint64_t{batchSize}, pageCount - pageOffset));
+            std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(count);
+            for (DWORD i = 0; i < count; ++i)
+            {
+                const std::uint64_t byteOffset = (pageOffset + i) * pageSize;
+                if (byteOffset > (std::numeric_limits<std::uintptr_t>::max)() - module.base)
+                    return {};
+                pages[i].VirtualAddress = reinterpret_cast<PVOID>(module.base + byteOffset);
+            }
+
+            if (!QueryWorkingSetEx(process, pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))))
+            {
+                warnings.push_back(module.name + L": " + ErrorText(L"QueryWorkingSetEx", GetLastError()));
+                return {};
+            }
+
+            for (const auto& page : pages)
+                if (page.VirtualAttributes.Valid)
+                    residentBytes += pageSize;
+        }
+
+        return residentBytes;
     }
 
     std::vector<Module> ReadModules(HANDLE process, unsigned architecture, const std::wstring& windows,
@@ -288,6 +339,8 @@ namespace
         }
         if (!complete)
             throw std::runtime_error("The loaded module list did not stabilize after eight attempts.");
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
         std::vector<Module> modules;
         modules.reserve(handles.size());
         for (const auto handle : handles)
@@ -314,7 +367,10 @@ namespace
             if (!GetModuleInformation(process, handle, &info, sizeof(info)))
                 warnings.push_back(module.name + L": " + ErrorText(L"GetModuleInformation", GetLastError()));
             else
+            {
                 module.size = info.SizeOfImage;
+                module.residentBytes = ReadResidentBytes(process, module, system.dwPageSize, warnings);
+            }
             Classify(module, windows, application);
             modules.push_back(std::move(module));
         }
@@ -428,13 +484,16 @@ namespace
 
     void PrintModule(std::wostream& out, const Module& module, unsigned architecture = sizeof(void*) * 8)
     {
-        if (!module.reasons.empty())
+        if (module.hotpatch)
+            out << L"*** WINDOWS HOTPATCH ***\n";
+        else if (!module.reasons.empty())
             out << L"*** POTENTIALLY INJECTED ***\n";
         out << L"Module Name: " << module.name << L"\nPath: "
             << (module.path.empty() ? L"Unavailable" : module.path) << L"\nBase: 0x"
             << std::hex << std::uppercase << std::setw(architecture / 4) << std::setfill(L'0')
             << module.base << std::dec << std::nouppercase << std::setfill(L' ')
             << L"\nSize: " << (module.size ? Mb(*module.size) + L" MB" : L"Unavailable (see warnings)")
+            << L"\nResident In Working Set: " << (module.residentBytes ? Mb(*module.residentBytes) + L" MB" : L"Unavailable (see warnings)")
             << L"\nCompany: " << module.version.company
             << L"\nVersion: " << module.version.file << L"\nProduct: " << module.version.product << L"\n";
         for (const auto& reason : module.reasons)
@@ -584,6 +643,8 @@ int wmain(int argc, wchar_t* argv[])
             [](const Module& module) { return module.microsoft; });
         const auto injectedCount = std::count_if(modules.begin(), modules.end(),
             [](const Module& module) { return !module.reasons.empty(); });
+        const auto hotpatchCount = std::count_if(modules.begin(), modules.end(),
+            [](const Module& module) { return module.hotpatch; });
         SYSTEMTIME now{};
         GetLocalTime(&now);
         wchar_t timestamp[32]{};
@@ -629,6 +690,7 @@ int wmain(int argc, wchar_t* argv[])
             << L"\nMicrosoft Modules: " << microsoftCount
             << L"\nNon-Microsoft Modules: " << modules.size() - microsoftCount
             << L"\nPotentially Injected: " << injectedCount
+            << L"\nWindows Hotpatch Modules: " << hotpatchCount
             << L"\nMicrosoft classification uses CompanyName metadata, not signature verification.\n"
             << L"Non-Microsoft count includes modules with unavailable company metadata.\n\n"
             << L"CLR Detection\n-------------\n";
@@ -645,6 +707,11 @@ int wmain(int argc, wchar_t* argv[])
         if (!clrFound) report << L"No CLR runtime detected.\n";
         report << L"\nFull Module List\n----------------\n";
         for (const auto& module : modules) PrintModule(report, module, architecture);
+        report << L"Windows Hotpatch Modules\n-----------------------\n"
+            << L"These modules matched Windows hotpatch naming or path indicators and were excluded from injected-module heuristics.\n\n";
+        if (!hotpatchCount) report << L"None detected.\n\n";
+        for (const auto& module : modules)
+            if (module.hotpatch) PrintModule(report, module, architecture);
         report << L"Potentially Injected Modules\n---------------------------\n"
             << L"Heuristics only: flags do not prove injection, malware, or memory-usage causation.\n"
             << L"Legitimate dependencies may be flagged; in-process software may also go undetected.\n\n";
@@ -654,11 +721,21 @@ int wmain(int argc, wchar_t* argv[])
         std::vector<const Module*> largest;
         for (const auto& module : modules) largest.push_back(&module);
         std::stable_sort(largest.begin(), largest.end(),
-            [](const Module* left, const Module* right) { return left->size > right->size; });
-        report << L"Largest Modules\n---------------\nImage sizes, not resident/private memory; do not sum as process memory usage.\n";
+            [](const Module* left, const Module* right)
+            {
+                if (left->residentBytes && right->residentBytes)
+                    return *left->residentBytes > *right->residentBytes;
+                if (left->residentBytes)
+                    return true;
+                if (right->residentBytes)
+                    return false;
+                return left->size > right->size;
+            });
+        report << L"Largest Modules By Resident Working Set\n--------------------------------------\nResident pages are physically present in this process working set; shared pages are counted here, and this is not private or exclusive memory usage.\n";
         for (const auto module : largest)
             report << module->name << L" "
-                << (module->size ? Mb(*module->size) + L" MB" : L"Unavailable (see warnings)") << L"\n";
+                << (module->residentBytes ? Mb(*module->residentBytes) + L" MB resident" : L"Unavailable (see warnings)")
+                << L" (" << (module->size ? Mb(*module->size) + L" MB image" : L"Unavailable image") << L")\n";
         report << L"\nWarnings\n--------\n";
         if (warnings.empty()) report << L"None.\n";
         for (const auto& warning : warnings) report << warning << L"\n";
@@ -666,11 +743,13 @@ int wmain(int argc, wchar_t* argv[])
         PrintConsole(text);
         std::wostringstream csv;
         csv.imbue(std::locale::classic());
-        csv << L"ModuleName,SizeMB,Company,Version,Path,SuspectedInjected\r\n";
+        csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected\r\n";
         for (const auto& module : modules)
             csv << CsvField(module.name) << L"," << (module.size ? Mb(*module.size) : L"")
+                << L"," << (module.residentBytes ? Mb(*module.residentBytes) : L"")
                 << L"," << CsvField(module.version.company)
                 << L"," << CsvField(module.version.file) << L"," << CsvField(module.path) << L","
+                << (module.hotpatch ? L"true" : L"false") << L","
                 << (module.reasons.empty() ? L"false" : L"true") << L"\r\n";
 
         const std::wstring csvPath = outputDirectory + L"Modules_" + std::to_wstring(targetPid) + L".csv";

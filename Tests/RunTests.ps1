@@ -72,15 +72,15 @@ try {
 	$csvPath = Join-Path $directory ("Modules_{0}.csv" -f $reportedPid)
 	$rows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8)
 	Assert-True ($rows.Count -eq $total) 'CSV module count disagrees with report'
-	Assert-True (($rows[0].PSObject.Properties.Name -join ',') -eq 'ModuleName,SizeMB,Company,Version,Path,SuspectedInjected') 'CSV columns differ from specification'
+	Assert-True (($rows[0].PSObject.Properties.Name -join ',') -eq 'ModuleName,SizeMB,ResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected') 'CSV columns differ from specification'
 	Assert-True (@($rows | Where-Object { $_.SuspectedInjected -eq 'true' }).Count -eq $injected) 'CSV suspected count disagrees with report'
 	$full = ($text -split 'Full Module List\r?\n-+\r?\n', 2)[1]
 	$full = ($full -split 'Potentially Injected Modules\r?\n', 2)[0]
 	Assert-True ([regex]::Matches($full, '(?m)^Module Name: ').Count -eq $total) 'Full module list count'
 	Assert-True ([regex]::Matches($full, '\*\*\* POTENTIALLY INJECTED \*\*\*').Count -eq $injected) 'Flag count in full module list'
-	$largest = ($text -split 'Largest Modules\r?\n-+\r?\n', 2)[1]
+	$largest = ($text -split 'Largest Modules By Resident Working Set\r?\n-+\r?\n', 2)[1]
 	$largest = ($largest -split '\r?\nWarnings\r?\n', 2)[0]
-	$sizes = [regex]::Matches($largest, '(?m)^.+ (\d+\.\d) MB\r?$')
+	$sizes = [regex]::Matches($largest, '(?m)^.+ (\d+\.\d) MB resident')
 	Assert-True ($sizes.Count -eq $total) 'Largest module list count'
 	$previous = [double]::PositiveInfinity
 	foreach ($size in $sizes) {

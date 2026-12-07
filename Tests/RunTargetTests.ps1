@@ -91,6 +91,7 @@ try {
 		Assert-True ($targetModule.Count -eq 1) 'Target executable not in module list'
 		Assert-True ($targetModule[0].SuspectedInjected -eq 'false') 'Rule A incorrectly used inspector directory'
 		Assert-True (@($rows | Where-Object { $_.Path -eq $inspectorPath }).Count -eq 0) 'Inspector module leaked into target report'
+		Assert-True ([regex]::IsMatch($text, '(?m)^Resident In Working Set: (?:\d+\.\d MB|Unavailable \(see warnings\))\r?$')) 'Module resident working-set field missing'
 		$total = [int][regex]::Match($text, 'Total Modules: (\d+)').Groups[1].Value
 		Assert-True ($rows.Count -eq $total) 'Target CSV/module summary disagreement'
 		$full = ($text -split 'Full Module List\r?\n-+\r?\n', 2)[1]

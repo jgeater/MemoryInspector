@@ -68,6 +68,9 @@ int main()
 		}
 		const auto combined = Candidate(L"falcon.dll", L"D:\\Vendor\\falcon.dll", L"CrowdStrike");
 		Check(combined.reasons.size() == 3, "Combined heuristic reasons");
+		const auto hotpatch = Candidate(L"ntdll_hotpatch.dll", L"C:\\Windows\\Hotpatch\\ntdll_hotpatch.dll", L"Microsoft Corporation");
+		Check(hotpatch.hotpatch, "Windows hotpatch module detected");
+		Check(hotpatch.reasons.empty(), "Hotpatch module excluded from injected heuristics");
 		Check(!Candidate(L"unknown.dll", L"", L"Unavailable").microsoft, "Missing company classification");
 		Check(Candidate(L"agent.dll", L"C:\\Windows\\agent.dll", L"MICROSOFT CORPORATION").microsoft, "Case-insensitive Microsoft classification");
 		Check(CsvField(L"a,\"b\"\r\nc") == L"\"a,\"\"b\"\"\r\nc\"", "CSV escaping");
