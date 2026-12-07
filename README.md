@@ -75,14 +75,24 @@ implemented.
 
 ## Interpretation and limitations
 
-Rule A: module path outside the actual Windows and application directories.
-Directory comparisons are case-insensitive and require a directory boundary.
-Rule B: CompanyName contains a listed security/monitoring vendor (case-insensitive).
-Rule C: module basename contains one of the specified name patterns.
-Any matching rule flags a module. Version resources are read using their language
-translations; missing metadata is displayed as unavailable. Microsoft classification
-uses CompanyName containing "Microsoft", not a verified digital signature;
-unavailable company metadata is counted with non-Microsoft modules.
+### `POTENTIALLY INJECTED` flagging rules
+
+A module is labeled `POTENTIALLY INJECTED` when **any one** of these rules matches:
+
+- **Rule A (path location):** module path is outside both:
+  - the actual Windows directory, and
+  - the inspected process application directory.
+  Path checks are case-insensitive and require a directory boundary match.
+- **Rule B (CompanyName vendor match):** version-resource `CompanyName` contains one
+  of the configured security/monitoring vendor strings (case-insensitive).
+- **Rule C (module name pattern):** module base filename contains one of the configured
+  name patterns (case-insensitive).
+
+If multiple rules match, all matched reasons are printed under that module in the
+report. Version resources are read using their language translations; missing metadata
+is displayed as unavailable. Microsoft classification uses CompanyName containing
+"Microsoft", not a verified digital signature; unavailable company metadata is counted
+with non-Microsoft modules.
 
 A flag does NOT prove injection, malicious behavior or memory-usage causation.
 Legitimate plug-ins can be flagged; software without matching paths/names/company
