@@ -28,6 +28,7 @@ int main()
 		Check(ParsePid(L"12345") == 12345, "Decimal PID");
 		Check(ParsePid(L"00042") == 42, "Leading-zero PID");
 		Check(ParsePid(L"4294967295") == (std::numeric_limits<DWORD>::max)(), "Maximum PID");
+		Check(OptionEquals(L"--PID", L"--pid"), "Case-insensitive option compare");
 		for (const auto invalid : { L"", L"0", L"-1", L"+1", L"12x", L" 12", L"12 ", L"4294967296" })
 		{
 			bool rejected = false;

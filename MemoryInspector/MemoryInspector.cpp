@@ -133,6 +133,11 @@ namespace
         return value;
     }
 
+    bool OptionEquals(const wchar_t* actual, const wchar_t* expected)
+    {
+        return actual && expected && CompareStringOrdinal(actual, -1, expected, -1, TRUE) == CSTR_EQUAL;
+    }
+
     std::wstring FileName(const std::wstring& path)
     {
         const size_t separator = path.find_last_of(L"\\/");
@@ -507,7 +512,7 @@ int wmain(int argc, wchar_t* argv[])
 {
     try
     {
-        if (argc == 2 && (std::wstring(argv[1]) == L"--help" || std::wstring(argv[1]) == L"/?"))
+        if (argc == 2 && (OptionEquals(argv[1], L"--help") || OptionEquals(argv[1], L"/?")))
         {
             PrintConsole(L"Usage: MemoryInspector.exe [--pid <PID>]\n"
                 L"Default: inspect this process. --pid: inspect a running process owned by the same user.\n"
@@ -517,7 +522,7 @@ int wmain(int argc, wchar_t* argv[])
         DWORD targetPid = GetCurrentProcessId();
         if (argc != 1)
         {
-            if (argc != 3 || std::wstring(argv[1]) != L"--pid")
+            if (argc != 3 || !OptionEquals(argv[1], L"--pid"))
                 throw std::runtime_error("Usage: MemoryInspector.exe [--pid <PID>]. Use --help for details.");
             targetPid = ParsePid(argv[2]);
         }
@@ -668,7 +673,7 @@ int wmain(int argc, wchar_t* argv[])
                 << L"," << CsvField(module.version.file) << L"," << CsvField(module.path) << L","
                 << (module.reasons.empty() ? L"false" : L"true") << L"\r\n";
 
-        const std::wstring csvPath = outputDirectory + L"Modules.csv";
+        const std::wstring csvPath = outputDirectory + L"Modules_" + std::to_wstring(targetPid) + L".csv";
         const ULONGLONG stagingId = GetTickCount64();
         std::wstring reportTemp;
         std::wstring csvTemp;

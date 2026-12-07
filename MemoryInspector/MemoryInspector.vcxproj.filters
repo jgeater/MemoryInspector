@@ -22,4 +22,12 @@
   <ItemGroup>
     <Manifest Include="app.manifest" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="GenerateVersionHeader.ps1" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="MemoryInspectorVersion.rc">
+      <Filter>Resource Files</Filter>
+    </ResourceCompile>
+  </ItemGroup>
 </Project>

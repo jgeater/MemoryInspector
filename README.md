@@ -18,6 +18,15 @@ msbuild MemoryInspector.sln /p:Configuration=Release /p:Platform=x64
 msbuild MemoryInspector.sln /p:Configuration=Release /p:Platform=x86
 ```
 
+The executable's Windows File Version and Product Version are generated at build
+time using the local build date in `YYYY.M.D.0` format.
+
+## Recent updates
+
+- `--pid` argument matching is now case-insensitive.
+- Module export file naming is now `Modules_<PID>.csv`.
+- Report and CSV exports are staged before final placement.
+
 ## Usage
 
 ```text
@@ -42,15 +51,15 @@ Place the inspector EXE in a writable directory. Output goes to the console and 
 
 ```text
 MemoryReport_<ComputerName>_<YYYYMMDD_HHMMSS>.txt
-Modules.csv
+Modules_<PID>.csv
 ```
 
 Both exports are UTF-8 with a BOM and are placed beside the EXE, not in the
 working directory. Report timestamps use local time. Existing reports are not
-overwritten; collisions receive a numeric suffix. Modules.csv is overwritten.
-Both exports are staged before final placement, and an unsuccessful CSV commit
-removes the report from that export attempt. Errors are reported explicitly;
-no fallback output directory is used.
+overwritten; collisions receive a numeric suffix. The matching `Modules_<PID>.csv`
+file is overwritten for each inspected target PID. Both exports are staged before
+final placement, and an unsuccessful CSV commit removes the report from that
+export attempt. Errors are reported explicitly; no fallback output directory is used.
 Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warnings.
 
 ## Included data

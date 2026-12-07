@@ -65,7 +65,7 @@ try {
 	Assert-True ($target.Start()) 'Target did not start'
 	$readyTask = $target.StandardOutput.ReadLineAsync()
 	Assert-True ($readyTask.Wait(10000) -and $readyTask.Result -eq 'READY') 'Target did not allocate memory and become ready'
-	$result = Invoke-Inspector ("--pid " + $target.Id)
+	$result = Invoke-Inspector ("--PID " + $target.Id)
 	if ($ExpectUnsupported) {
 		Assert-True ($result.ExitCode -eq 1 -and $result.ErrorOutput.Contains('Run the x64')) 'x86-to-x64 must give actionable error'
 		Assert-True (@(Get-ChildItem -LiteralPath $directory -Filter 'MemoryReport_*.txt').Count -eq 0) 'Unsupported target created report'
@@ -85,7 +85,8 @@ try {
 			$value = [double]::Parse($match.Groups[1].Value, [System.Globalization.CultureInfo]::InvariantCulture)
 			Assert-True ($value -ge 64.0) ("Did not measure 64 MB target allocation: $label")
 		}
-		$rows = @(Import-Csv -LiteralPath (Join-Path $directory 'Modules.csv') -Encoding UTF8)
+		$csvPath = Join-Path $directory ("Modules_{0}.csv" -f $target.Id)
+		$rows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8)
 		$targetModule = @($rows | Where-Object { $_.Path -eq $targetSource })
 		Assert-True ($targetModule.Count -eq 1) 'Target executable not in module list'
 		Assert-True ($targetModule[0].SuspectedInjected -eq 'false') 'Rule A incorrectly used inspector directory'
@@ -111,8 +112,9 @@ finally {
 	foreach ($report in @(Get-ChildItem -LiteralPath $directory -Filter 'MemoryReport_*.txt')) {
 		Remove-Item -LiteralPath $report.FullName
 	}
-	$csvPath = Join-Path $directory 'Modules.csv'
-	if (Test-Path -LiteralPath $csvPath) { Remove-Item -LiteralPath $csvPath }
+	foreach ($csv in @(Get-ChildItem -LiteralPath $directory -Filter 'Modules_*.csv' -ErrorAction SilentlyContinue)) {
+		Remove-Item -LiteralPath $csv.FullName
+	}
 	if (Test-Path -LiteralPath $inspectorPath) { Remove-Item -LiteralPath $inspectorPath }
 	Remove-Item -LiteralPath $directory
 }

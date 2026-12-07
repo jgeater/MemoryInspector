@@ -1,0 +1,34 @@
+#include <winresrc.h>
+#include "BuildVersionGenerated.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION VER_FILEVERSION
+ PRODUCTVERSION VER_PRODUCTVERSION
+ FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS__WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+	BLOCK "StringFileInfo"
+	BEGIN
+		BLOCK "040904B0"
+		BEGIN
+			VALUE "CompanyName", "MemoryInspector Project\0"
+			VALUE "FileDescription", "MemoryInspector\0"
+			VALUE "FileVersion", VER_FILEVERSION_STR "\0"
+			VALUE "InternalName", "MemoryInspector.exe\0"
+			VALUE "OriginalFilename", "MemoryInspector.exe\0"
+			VALUE "ProductName", "MemoryInspector\0"
+			VALUE "ProductVersion", VER_PRODUCTVERSION_STR "\0"
+		END
+	END
+	BLOCK "VarFileInfo"
+	BEGIN
+		VALUE "Translation", 0x0409, 1200
+	END
+END

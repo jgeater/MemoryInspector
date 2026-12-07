@@ -12,9 +12,10 @@ function Assert-True([bool] $Condition, [string] $Message) {
 	if (-not $Condition) { throw $Message }
 }
 
-function Invoke-Inspector {
+function Invoke-Inspector([string] $Arguments = '') {
 	$start = New-Object System.Diagnostics.ProcessStartInfo
 	$start.FileName = $testExe
+	$start.Arguments = $Arguments
 	$start.WorkingDirectory = [System.IO.Path]::GetTempPath()
 	$start.UseShellExecute = $false
 	$start.RedirectStandardOutput = $true
@@ -66,7 +67,9 @@ try {
 	$other = [int][regex]::Match($text, 'Non-Microsoft Modules: (\d+)').Groups[1].Value
 	$injected = [int][regex]::Match($text, 'Potentially Injected: (\d+)').Groups[1].Value
 	Assert-True ($total -gt 0 -and $total -eq $microsoft + $other) 'Summary counts do not add up'
-	$csvPath = Join-Path $directory 'Modules.csv'
+	$reportedPid = [int][regex]::Match($text, '(?m)^PID: (\d+)\r?$').Groups[1].Value
+	Assert-True ($reportedPid -gt 0) 'Report PID not found'
+	$csvPath = Join-Path $directory ("Modules_{0}.csv" -f $reportedPid)
 	$rows = @(Import-Csv -LiteralPath $csvPath -Encoding UTF8)
 	Assert-True ($rows.Count -eq $total) 'CSV module count disagrees with report'
 	Assert-True (($rows[0].PSObject.Properties.Name -join ',') -eq 'ModuleName,SizeMB,Company,Version,Path,SuspectedInjected') 'CSV columns differ from specification'
@@ -89,19 +92,21 @@ try {
 	Assert-True ($again.ExitCode -eq 0 -or $again.ExitCode -eq 2) 'Second report failed'
 	Assert-True (@(Get-ChildItem -LiteralPath $directory -Filter 'MemoryReport_*.txt').Count -eq 2) 'Existing report was overwritten'
 	Assert-True ([System.IO.File]::ReadAllText($reports[0].FullName, [System.Text.Encoding]::UTF8) -eq $text) 'First report changed'
-	Remove-Item -LiteralPath $csvPath
-	New-Item -ItemType Directory -Path $csvPath | Out-Null
-	$failed = Invoke-Inspector
+	$failureTargetPid = $PID
+	$blockedCsvPath = Join-Path $directory ("Modules_{0}.csv" -f $failureTargetPid)
+	if (Test-Path -LiteralPath $blockedCsvPath) { Remove-Item -LiteralPath $blockedCsvPath -Recurse }
+	New-Item -ItemType Directory -Path $blockedCsvPath | Out-Null
+	$failed = Invoke-Inspector ("--PID " + $failureTargetPid)
 	Assert-True ($failed.ExitCode -eq 1) 'Export failure did not return exit code 1'
-	Assert-True ($failed.ErrorOutput.Contains('Modules.csv') -and $failed.ErrorOutput.Contains('MoveFileExW')) 'Export error not explicit'
+	Assert-True ($failed.ErrorOutput.Contains(("Modules_{0}.csv" -f $failureTargetPid)) -and $failed.ErrorOutput.Contains('MoveFileExW')) 'Export error not explicit'
 	Assert-True (-not $failed.Output.Contains('CSV exported:')) 'Export failure claimed CSV success'
 	Assert-True (@(Get-ChildItem -LiteralPath $directory -Filter 'MemoryReport_*.txt').Count -eq 2) 'Failed CSV commit left a report from the failed export'
 	Write-Output "All $Architecture-bit integration tests passed (initial exit code $($result.ExitCode))."
 }
 finally {
-	$csvPath = Join-Path $directory 'Modules.csv'
-	if (Test-Path -LiteralPath $csvPath -PathType Container) { Remove-Item -LiteralPath $csvPath }
-	elseif (Test-Path -LiteralPath $csvPath -PathType Leaf) { Remove-Item -LiteralPath $csvPath }
+	foreach ($csv in @(Get-ChildItem -LiteralPath $directory -Filter 'Modules_*.csv' -ErrorAction SilentlyContinue)) {
+		Remove-Item -LiteralPath $csv.FullName -Recurse
+	}
 	foreach ($report in @(Get-ChildItem -LiteralPath $directory -Filter 'MemoryReport_*.txt')) {
 		Remove-Item -LiteralPath $report.FullName
 	}
