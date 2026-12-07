@@ -19,7 +19,8 @@ msbuild MemoryInspector.sln /p:Configuration=Release /p:Platform=x86
 ```
 
 The executable's Windows File Version and Product Version are generated at build
-time using the local build date in `YYYY.M.D.0` format.
+time using the local build date and daily build counter in `YYYY.M.D.N` format,
+where `N` increments with each local build on that date.
 
 ## Recent updates
 

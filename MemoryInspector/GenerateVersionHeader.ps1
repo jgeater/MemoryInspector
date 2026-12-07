@@ -4,8 +4,28 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $now = Get-Date
-$versionNumeric = '{0},{1},{2},0' -f $now.Year, $now.Month, $now.Day
-$versionString = '{0}.{1}.{2}.0' -f $now.Year, $now.Month, $now.Day
+$dateKey = $now.ToString('yyyyMMdd')
+$counterRoot = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:TEMP } else { $env:LOCALAPPDATA }
+$counterDirectory = Join-Path $counterRoot 'MemoryInspector\BuildVersionCounters'
+$counterPath = Join-Path $counterDirectory ("BuildCounter_{0}.txt" -f $dateKey)
+
+New-Item -ItemType Directory -Path $counterDirectory -Force | Out-Null
+
+$counter = 0
+if (Test-Path -LiteralPath $counterPath) {
+	$raw = Get-Content -LiteralPath $counterPath -Raw
+	if (-not [int]::TryParse($raw.Trim(), [ref]$counter)) {
+		throw "Invalid build counter contents at $counterPath"
+	}
+}
+$counter++
+if ($counter -gt 65535) {
+	throw "Build counter exceeded version component limit (65535) for $dateKey."
+}
+Set-Content -LiteralPath $counterPath -Value $counter -Encoding ASCII
+
+$versionNumeric = '{0},{1},{2},{3}' -f $now.Year, $now.Month, $now.Day, $counter
+$versionString = '{0}.{1}.{2}.{3}' -f $now.Year, $now.Month, $now.Day, $counter
 
 $content = @(
 	"#define VER_FILEVERSION $versionNumeric"
