@@ -1,0 +1,108 @@
+MemoryInspector
+===============
+Native C++17 Unicode console diagnostics for its own process or a running
+same-user process on Windows 10, Windows 11 and Windows Server 2019+.
+
+Build
+-----
+Open MemoryInspector.sln in Visual Studio 2022 or newer with Desktop development
+with C++ and a Windows 10/11 SDK installed. Choose Debug/Release and x86/x64.
+The project selects v143 in VS 2022 and v145 in VS 2026. MemoryInspector.slnx
+is also available for newer Visual Studio versions. The static CRT permits
+copying the built EXE to another supported system without a VC++ redistributable.
+
+From a Developer Command Prompt:
+  msbuild MemoryInspector.sln /p:Configuration=Release /p:Platform=x64
+  msbuild MemoryInspector.sln /p:Configuration=Release /p:Platform=x86
+
+Usage
+-----
+  MemoryInspector.exe                 (inspect itself)
+  MemoryInspector.exe --pid 12345     (inspect a running same-user process)
+  MemoryInspector.exe --help
+
+Find the PID in Task Manager's Details tab. Ownership is checked by comparing
+process-token user SIDs, not user names. No debug privilege is enabled; only
+query/read/synchronize access is requested. Same ownership does not guarantee
+access: elevated or protected targets may be denied by Windows. Use a matching
+integrity/elevation context where appropriate; access errors are reported.
+The x64 inspector supports both x64 and x86 targets. The x86 inspector supports
+only x86 targets; a 64-bit target produces an explicit request to use x64.
+PID, executable path, architecture, identity, integrity, memory, modules and CLR
+information describe the target. Machine/OS/RAM/page-file information describes
+the shared host. Rule A uses the target's application directory. The target is
+not modified or suspended; exiting during collection produces an explicit error.
+
+Place the inspector EXE in a writable directory. Output goes to the console and to:
+  MemoryReport_<ComputerName>_<YYYYMMDD_HHMMSS>.txt
+  Modules.csv
+Both exports are UTF-8 with a BOM and are placed beside the EXE, not in the
+working directory. Report timestamps use local time. Existing reports are not
+overwritten; collisions receive a numeric suffix. Modules.csv is overwritten.
+Both exports are staged before final placement, and an unsuccessful CSV commit
+removes the report from that export attempt. Errors are reported explicitly;
+no fallback output directory is used.
+Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warnings.
+
+Included data
+-------------
+Environment, process identity/integrity, OS build, physical RAM, configured page
+file size, system commit limit, process memory counters, reserved/committed virtual
+address space, full module/version metadata, summary counts, suspected modules
+with reasons, all modules ranked by image size, CLR detection and module CSV.
+Memory values use MB = 1,048,576 bytes and one decimal place. CLR Version is the
+loaded runtime DLL's file version. Optional working-set page breakdown is not
+implemented.
+
+Interpretation and limitations
+------------------------------
+Rule A: module path outside the actual Windows and application directories.
+Directory comparisons are case-insensitive and require a directory boundary.
+Rule B: CompanyName contains a listed security/monitoring vendor (case-insensitive).
+Rule C: module basename contains one of the specified name patterns.
+Any matching rule flags a module. Version resources are read using their language
+translations; missing metadata is displayed as unavailable. Microsoft classification
+uses CompanyName containing "Microsoft", not a verified digital signature;
+unavailable company metadata is counted with non-Microsoft modules.
+
+A flag does NOT prove injection, malicious behavior or memory-usage causation.
+Legitimate plug-ins can be flagged; software without matching paths/names/company
+metadata can be missed. Only normally loaded modules visible to PSAPI are listed;
+manual mappings, data-file loads and activity in other processes are not detected.
+DLL image sizes are not resident/private memory and must not be summed as process
+memory consumption. Pagefile Usage is process commit charge, not disk page-file
+occupancy. Page File Size is the sum of configured paging files; GlobalMemoryStatusEx
+TotalPageFile is shown separately as System Commit Limit.
+
+Counters and module lists are sequential, not an atomic snapshot. In self mode,
+the utility's own allocations affect measurements. External inspection does not
+load code into the target. Module loads/unloads during collection can cause
+warnings or collection errors. Run comparable target workloads/configurations on
+both machines; use --pid for the affected application's actual memory/modules.
+Reports contain user, machine and file-path information; handle them accordingly.
+
+Tests
+-----
+Unit tests need only the Windows SDK and compiler. From an x64 or x86 Native Tools
+Command Prompt at the solution directory:
+  cl /nologo /std:c++17 /EHsc /MT /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 Tests\MemoryInspectorTests.cpp /Fe:MemoryInspectorTests.exe /link Psapi.lib Version.lib Advapi32.lib
+  MemoryInspectorTests.exe
+
+Integration tests (after building each architecture):
+  powershell -NoProfile -File Tests\RunTests.ps1 -Executable .\x64\Release\MemoryInspector.exe -Architecture 64
+  powershell -NoProfile -File Tests\RunTests.ps1 -Executable .\Release\MemoryInspector.exe -Architecture 32
+The integration test uses a unique directory under the OS temporary directory and
+removes only the files it creates. It validates Unicode paths, CSV/report agreement,
+memory precision, image-size ordering, OS build reporting and explicit export errors.
+
+External-process tests use a same-user fixture with 64 MB of touched private memory.
+Compile the fixture in each architecture's Native Tools Command Prompt:
+  cl /nologo /std:c++17 /EHsc /MT Tests\InspectionTarget.cpp /Fe:InspectionTarget.exe
+Then, using an inspector and fixture of the desired architectures:
+  powershell -NoProfile -File Tests\RunTargetTests.ps1 -Executable .\x64\Release\MemoryInspector.exe -TargetExecutable .\InspectionTarget.exe -TargetArchitecture 64
+Use -TargetArchitecture 32 for an x86 fixture. To test rejecting an x64 fixture
+from the x86 inspector, specify -TargetArchitecture 64 -ExpectUnsupported.
+Tests verify the target PID/path, known memory allocation, target module list,
+Rule A application-directory selection, address width, output location, argument
+validation, help and exited-process errors. The fixture is stopped and test
+exports are removed at completion.

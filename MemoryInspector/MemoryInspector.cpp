@@ -1,0 +1,751 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+#include <Psapi.h>
+
+#pragma comment(lib, "Psapi.lib")
+#pragma comment(lib, "Version.lib")
+#pragma comment(lib, "Advapi32.lib")
+
+#include <algorithm>
+#include <cstdint>
+#include <cwctype>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <locale>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace
+{
+    struct Handle
+    {
+        explicit Handle(HANDLE value) : value(value) {}
+        ~Handle()
+        {
+            if (value && value != INVALID_HANDLE_VALUE)
+                CloseHandle(value);
+        }
+        Handle(const Handle&) = delete;
+        Handle& operator=(const Handle&) = delete;
+        HANDLE value;
+    };
+
+    std::wstring ErrorText(const wchar_t* operation, DWORD error)
+    {
+        return std::wstring(operation) + L" failed (Windows error " + std::to_wstring(error) + L").";
+    }
+
+    std::string Utf8(const std::wstring& text)
+    {
+        if (text.empty())
+            return {};
+        if (text.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+            throw std::runtime_error("Text exceeds the Windows conversion limit.");
+        const int size = static_cast<int>(text.size());
+        const int required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size,
+            nullptr, 0, nullptr, nullptr);
+        if (!required)
+            throw std::runtime_error("UTF-8 conversion failed (Windows error " +
+                std::to_string(GetLastError()) + ").");
+        std::string result(required, '\0');
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), size,
+            result.data(), required, nullptr, nullptr))
+            throw std::runtime_error("UTF-8 conversion failed (Windows error " +
+                std::to_string(GetLastError()) + ").");
+        return result;
+    }
+
+    [[noreturn]] void Fail(const wchar_t* operation, DWORD error = GetLastError())
+    {
+        throw std::runtime_error(Utf8(ErrorText(operation, error)));
+    }
+
+    DWORD ParsePid(const std::wstring& text)
+    {
+        DWORD result = 0;
+        if (text.empty())
+            throw std::runtime_error("PID must be a positive decimal integer.");
+        for (const auto c : text)
+        {
+            if (c < L'0' || c > L'9')
+                throw std::runtime_error("PID must contain decimal digits only.");
+            const DWORD digit = static_cast<DWORD>(c - L'0');
+            if (result > ((std::numeric_limits<DWORD>::max)() - digit) / 10)
+                throw std::runtime_error("PID exceeds the Windows process ID range.");
+            result = result * 10 + digit;
+        }
+        if (!result)
+            throw std::runtime_error("PID must be greater than zero.");
+        return result;
+    }
+
+    void RequireRunning(HANDLE process)
+    {
+        const DWORD status = WaitForSingleObject(process, 0);
+        if (status == WAIT_FAILED)
+            Fail(L"WaitForSingleObject(target)");
+        if (status != WAIT_TIMEOUT)
+            throw std::runtime_error("The target process exited before diagnostics completed.");
+    }
+
+    unsigned ProcessArchitecture(HANDLE process)
+    {
+        BOOL wow64 = FALSE;
+        if (!IsWow64Process(process, &wow64))
+            Fail(L"IsWow64Process");
+        if (wow64)
+            return 32;
+        SYSTEM_INFO native{};
+        GetNativeSystemInfo(&native);
+        switch (native.wProcessorArchitecture)
+        {
+        case PROCESSOR_ARCHITECTURE_INTEL:
+        case PROCESSOR_ARCHITECTURE_ARM:
+            return 32;
+        case PROCESSOR_ARCHITECTURE_AMD64:
+        case PROCESSOR_ARCHITECTURE_ARM64:
+        case PROCESSOR_ARCHITECTURE_IA64:
+            return 64;
+        default:
+            throw std::runtime_error("Unsupported native processor architecture.");
+        }
+    }
+
+    std::wstring Mb(std::uint64_t bytes)
+    {
+        std::wostringstream stream;
+        stream.imbue(std::locale::classic());
+        stream << std::fixed << std::setprecision(1) << static_cast<double>(bytes) / 1048576.0;
+        return stream.str();
+    }
+
+    std::wstring Lower(std::wstring value)
+    {
+        std::transform(value.begin(), value.end(), value.begin(),
+            [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        return value;
+    }
+
+    std::wstring FileName(const std::wstring& path)
+    {
+        const size_t separator = path.find_last_of(L"\\/");
+        return separator == std::wstring::npos ? path : path.substr(separator + 1);
+    }
+
+    bool IsWithin(const std::wstring& path, std::wstring directory)
+    {
+        while (!directory.empty() && (directory.back() == L'\\' || directory.back() == L'/'))
+            directory.pop_back();
+        if (directory.empty() || path.size() < directory.size())
+            return false;
+        return CompareStringOrdinal(path.data(), static_cast<int>(directory.size()),
+            directory.data(), static_cast<int>(directory.size()), TRUE) == CSTR_EQUAL &&
+            (path.size() == directory.size() || path[directory.size()] == L'\\' ||
+                path[directory.size()] == L'/');
+    }
+
+    struct Version
+    {
+        std::wstring company = L"Unavailable";
+        std::wstring file = L"Unavailable";
+        std::wstring product = L"Unavailable";
+    };
+
+    struct Module
+    {
+        std::wstring name;
+        std::wstring path;
+        std::uintptr_t base = 0;
+        std::optional<DWORD> size;
+        Version version;
+        std::vector<std::wstring> reasons;
+        bool microsoft = false;
+    };
+
+    Version ReadVersion(const std::wstring& path, std::vector<std::wstring>& warnings)
+    {
+        Version result;
+        DWORD unused = 0;
+        const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
+        if (!size)
+        {
+            const DWORD error = GetLastError();
+            if (error != ERROR_RESOURCE_DATA_NOT_FOUND && error != ERROR_RESOURCE_TYPE_NOT_FOUND &&
+                error != ERROR_RESOURCE_NAME_NOT_FOUND && error != ERROR_RESOURCE_LANG_NOT_FOUND)
+                warnings.push_back(path + L": " + ErrorText(L"GetFileVersionInfoSizeW", error));
+            else
+                result.company = result.file = result.product = L"Unavailable (no version resource)";
+            return result;
+        }
+        std::vector<BYTE> data(size);
+        if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
+        {
+            warnings.push_back(path + L": " + ErrorText(L"GetFileVersionInfoW", GetLastError()));
+            return result;
+        }
+        struct Translation { WORD language; WORD codePage; };
+        Translation* translations = nullptr;
+        UINT translationSize = 0;
+        std::vector<Translation> languages;
+        if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
+            reinterpret_cast<void**>(&translations), &translationSize))
+            languages.assign(translations, translations + translationSize / sizeof(Translation));
+        languages.push_back({ 0x0409, 0x04b0 });
+        languages.push_back({ 0x0409, 0x04e4 });
+        const auto read = [&](const wchar_t* key)
+        {
+            for (const auto& language : languages)
+            {
+                wchar_t query[128]{};
+                swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s",
+                    language.language, language.codePage, key);
+                wchar_t* value = nullptr;
+                UINT length = 0;
+                if (VerQueryValueW(data.data(), query, reinterpret_cast<void**>(&value), &length) &&
+                    length > 1 && value[0])
+                    return std::wstring(value, wcsnlen_s(value, length));
+            }
+            return std::wstring(L"Unavailable (field not present)");
+        };
+        result.company = read(L"CompanyName");
+        result.product = read(L"ProductName");
+        result.file = read(L"FileVersion");
+        VS_FIXEDFILEINFO* fixed = nullptr;
+        UINT fixedSize = 0;
+        if (result.file.find(L"Unavailable") == 0 &&
+            VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedSize) &&
+            fixedSize >= sizeof(VS_FIXEDFILEINFO) && fixed->dwSignature == 0xfeef04bd)
+        {
+            result.file = std::to_wstring(HIWORD(fixed->dwFileVersionMS)) + L"." +
+                std::to_wstring(LOWORD(fixed->dwFileVersionMS)) + L"." +
+                std::to_wstring(HIWORD(fixed->dwFileVersionLS)) + L"." +
+                std::to_wstring(LOWORD(fixed->dwFileVersionLS));
+        }
+        return result;
+    }
+
+    void Classify(Module& module, const std::wstring& windows, const std::wstring& application)
+    {
+        if (!module.path.empty() && !IsWithin(module.path, windows) && !IsWithin(module.path, application))
+            module.reasons.push_back(L"Rule A: outside Windows and application directories");
+        const auto company = Lower(module.version.company);
+        const wchar_t* vendors[] = { L"crowdstrike", L"sentinelone", L"tanium", L"nexthink",
+            L"datadog", L"dynatrace", L"appdynamics", L"cisco", L"vmware", L"citrix",
+            L"beyondtrust", L"microsoft defender" };
+        for (const auto vendor : vendors)
+        {
+            if (company.find(vendor) != std::wstring::npos)
+            {
+                module.reasons.push_back(std::wstring(L"Rule B: company contains ") + vendor);
+                break;
+            }
+        }
+        const auto name = Lower(module.name);
+        const wchar_t* patterns[] = { L"sense", L"crowd", L"falcon", L"sentinel", L"tanium",
+            L"dtrace", L"appd", L"ddog", L"nexthink" };
+        for (const auto pattern : patterns)
+        {
+            if (name.find(pattern) != std::wstring::npos)
+            {
+                module.reasons.push_back(std::wstring(L"Rule C: module name contains ") + pattern);
+                break;
+            }
+        }
+        module.microsoft = company.find(L"microsoft") != std::wstring::npos;
+    }
+
+    std::vector<Module> ReadModules(HANDLE process, unsigned architecture, const std::wstring& windows,
+        const std::wstring& application, std::vector<std::wstring>& warnings)
+    {
+        std::vector<HMODULE> handles(128);
+        DWORD needed = 0;
+        bool complete = false;
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            const DWORD capacity = static_cast<DWORD>(handles.size() * sizeof(HMODULE));
+            if (!EnumProcessModulesEx(process, handles.data(), capacity, &needed,
+                architecture == 32 ? LIST_MODULES_32BIT : LIST_MODULES_64BIT))
+                Fail(L"EnumProcessModulesEx");
+            if (needed <= capacity)
+            {
+                handles.resize(needed / sizeof(HMODULE));
+                complete = true;
+                break;
+            }
+            handles.resize(needed / sizeof(HMODULE) + 32);
+        }
+        if (!complete)
+            throw std::runtime_error("The loaded module list did not stabilize after eight attempts.");
+        std::vector<Module> modules;
+        modules.reserve(handles.size());
+        for (const auto handle : handles)
+        {
+            Module module;
+            module.base = reinterpret_cast<std::uintptr_t>(handle);
+            std::vector<wchar_t> path(32768);
+            const DWORD length = GetModuleFileNameExW(process, handle, path.data(),
+                static_cast<DWORD>(path.size()));
+            if (!length || length >= path.size())
+            {
+                warnings.push_back(ErrorText(L"GetModuleFileNameExW",
+                    length ? ERROR_INSUFFICIENT_BUFFER : GetLastError()) + L" Base: " +
+                    std::to_wstring(module.base));
+                module.name = L"Unavailable";
+            }
+            else
+            {
+                module.path.assign(path.data(), length);
+                module.name = FileName(module.path);
+                module.version = ReadVersion(module.path, warnings);
+            }
+            MODULEINFO info{};
+            if (!GetModuleInformation(process, handle, &info, sizeof(info)))
+                warnings.push_back(module.name + L": " + ErrorText(L"GetModuleInformation", GetLastError()));
+            else
+                module.size = info.SizeOfImage;
+            Classify(module, windows, application);
+            modules.push_back(std::move(module));
+        }
+        return modules;
+    }
+
+    struct Identity
+    {
+        std::wstring user;
+        std::wstring domain;
+        std::wstring integrity;
+    };
+
+    std::vector<BYTE> TokenData(HANDLE token, TOKEN_INFORMATION_CLASS type)
+    {
+        DWORD needed = 0;
+        if (GetTokenInformation(token, type, nullptr, 0, &needed) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            Fail(L"GetTokenInformation(size)");
+        std::vector<BYTE> data(needed);
+        if (!GetTokenInformation(token, type, data.data(), needed, &needed))
+            Fail(L"GetTokenInformation");
+        return data;
+    }
+
+    Identity ReadIdentity(HANDLE process)
+    {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(process, TOKEN_QUERY, &rawToken))
+            Fail(L"OpenProcessToken(target)");
+        Handle token(rawToken);
+        const auto userData = TokenData(token.value, TokenUser);
+        const auto user = reinterpret_cast<const TOKEN_USER*>(userData.data());
+        HANDLE rawInspectorToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawInspectorToken))
+            Fail(L"OpenProcessToken(inspector)");
+        Handle inspectorToken(rawInspectorToken);
+        const auto inspectorUserData = TokenData(inspectorToken.value, TokenUser);
+        const auto inspectorUser = reinterpret_cast<const TOKEN_USER*>(inspectorUserData.data());
+        if (!EqualSid(user->User.Sid, inspectorUser->User.Sid))
+            throw std::runtime_error("The target process belongs to a different user. Only same-user inspection is supported.");
+        DWORD nameSize = 0, domainSize = 0;
+        SID_NAME_USE use{};
+        if (LookupAccountSidW(nullptr, user->User.Sid, nullptr, &nameSize, nullptr, &domainSize, &use) ||
+            GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            Fail(L"LookupAccountSidW(size)");
+        std::vector<wchar_t> name(nameSize);
+        std::vector<wchar_t> domain((std::max)(domainSize, DWORD{ 1 }));
+        domainSize = static_cast<DWORD>(domain.size());
+        if (!LookupAccountSidW(nullptr, user->User.Sid, name.data(), &nameSize, domain.data(), &domainSize, &use))
+            Fail(L"LookupAccountSidW");
+        Identity identity{ name.data(), domain.data(), L"" };
+        const auto integrityData = TokenData(token.value, TokenIntegrityLevel);
+        const auto label = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(integrityData.data());
+        if (!IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) == 0)
+            Fail(L"Token integrity SID validation", ERROR_INVALID_SID);
+        const DWORD level = *GetSidSubAuthority(label->Label.Sid,
+            *GetSidSubAuthorityCount(label->Label.Sid) - 1);
+        if (level < SECURITY_MANDATORY_LOW_RID) identity.integrity = L"Untrusted";
+        else if (level < SECURITY_MANDATORY_MEDIUM_RID) identity.integrity = L"Low";
+        else if (level < SECURITY_MANDATORY_HIGH_RID) identity.integrity = L"Medium";
+        else if (level < SECURITY_MANDATORY_SYSTEM_RID) identity.integrity = L"High";
+        else if (level < SECURITY_MANDATORY_PROTECTED_PROCESS_RID) identity.integrity = L"System";
+        else identity.integrity = L"Protected process";
+        identity.integrity += L" (RID " + std::to_wstring(level) + L")";
+        return identity;
+    }
+
+    BOOL CALLBACK CountPageFiles(LPVOID context, PENUM_PAGE_FILE_INFORMATION info, LPCWSTR)
+    {
+        *static_cast<std::uint64_t*>(context) += static_cast<std::uint64_t>(info->TotalSize);
+        return TRUE;
+    }
+
+    struct AddressSpace
+    {
+        std::uint64_t reserved = 0;
+        std::uint64_t committed = 0;
+    };
+
+    AddressSpace ReadAddressSpace(HANDLE process, unsigned architecture)
+    {
+        AddressSpace result;
+        std::uintptr_t address = 0;
+        for (;;)
+        {
+            if (architecture == 32 && static_cast<std::uint64_t>(address) >= (std::uint64_t{ 1 } << 32))
+                break;
+            MEMORY_BASIC_INFORMATION info{};
+            if (!VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &info, sizeof(info)))
+            {
+                const DWORD error = GetLastError();
+                if (error == ERROR_INVALID_PARAMETER)
+                    break; // The first address beyond the target-accessible address space.
+                Fail(L"VirtualQueryEx", error);
+            }
+            const std::uint64_t regionSize = architecture == 32 ?
+                (std::min)(static_cast<std::uint64_t>(info.RegionSize),
+                    (std::uint64_t{ 1 } << 32) - static_cast<std::uint64_t>(address)) : info.RegionSize;
+            if (info.State == MEM_COMMIT) result.committed += regionSize;
+            else if (info.State == MEM_RESERVE) result.reserved += regionSize;
+            const auto base = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+            if (info.RegionSize > (std::numeric_limits<std::uintptr_t>::max)() - base)
+                break;
+            const auto next = base + info.RegionSize;
+            if (next <= address)
+                throw std::runtime_error("VirtualQuery returned a non-advancing region.");
+            address = next;
+        }
+        return result;
+    }
+
+    void PrintModule(std::wostream& out, const Module& module, unsigned architecture = sizeof(void*) * 8)
+    {
+        if (!module.reasons.empty())
+            out << L"*** POTENTIALLY INJECTED ***\n";
+        out << L"Module Name: " << module.name << L"\nPath: "
+            << (module.path.empty() ? L"Unavailable" : module.path) << L"\nBase: 0x"
+            << std::hex << std::uppercase << std::setw(architecture / 4) << std::setfill(L'0')
+            << module.base << std::dec << std::nouppercase << std::setfill(L' ')
+            << L"\nSize: " << (module.size ? Mb(*module.size) + L" MB" : L"Unavailable (see warnings)")
+            << L"\nCompany: " << module.version.company
+            << L"\nVersion: " << module.version.file << L"\nProduct: " << module.version.product << L"\n";
+        for (const auto& reason : module.reasons)
+            out << L"Reason: " << reason << L"\n";
+        out << L"\n";
+    }
+
+    std::wstring CsvField(const std::wstring& text)
+    {
+        std::wstring result = L"\"";
+        for (const auto c : text)
+        {
+            if (c == L'\"') result += L'\"';
+            result += c;
+        }
+        return result + L"\"";
+    }
+
+    void WriteBytes(HANDLE handle, const std::string& bytes)
+    {
+        size_t offset = 0;
+        while (offset < bytes.size())
+        {
+            DWORD written = 0;
+            const DWORD count = static_cast<DWORD>((std::min)(bytes.size() - offset, size_t{ 1048576 }));
+            if (!WriteFile(handle, bytes.data() + offset, count, &written, nullptr))
+                Fail(L"WriteFile");
+            if (!written)
+                Fail(L"WriteFile (zero bytes written)", ERROR_WRITE_FAULT);
+            offset += written;
+        }
+    }
+
+    void PrintConsole(const std::wstring& text)
+    {
+        const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD mode = 0;
+        if (!GetConsoleMode(output, &mode))
+        {
+            WriteBytes(output, Utf8(text));
+            return;
+        }
+        size_t offset = 0;
+        while (offset < text.size())
+        {
+            DWORD written = 0;
+            const DWORD count = static_cast<DWORD>((std::min)(text.size() - offset, size_t{ 8192 }));
+            if (!WriteConsoleW(output, text.data() + offset, count, &written, nullptr))
+                Fail(L"WriteConsoleW");
+            if (!written)
+                Fail(L"WriteConsoleW (zero characters written)", ERROR_WRITE_FAULT);
+            offset += written;
+        }
+    }
+
+    bool WriteExport(const std::wstring& path, const std::wstring& text, bool overwrite)
+    {
+        Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            overwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (file.value == INVALID_HANDLE_VALUE)
+        {
+            const DWORD error = GetLastError();
+            if (!overwrite && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS))
+                return false;
+            throw std::runtime_error(Utf8(path + L": " + ErrorText(L"CreateFileW", error)));
+        }
+        WriteBytes(file.value, std::string("\xEF\xBB\xBF") + Utf8(text));
+        if (!FlushFileBuffers(file.value))
+            Fail(L"FlushFileBuffers");
+        return true;
+    }
+}
+
+int wmain(int argc, wchar_t* argv[])
+{
+    try
+    {
+        if (argc == 2 && (std::wstring(argv[1]) == L"--help" || std::wstring(argv[1]) == L"/?"))
+        {
+            PrintConsole(L"Usage: MemoryInspector.exe [--pid <PID>]\n"
+                L"Default: inspect this process. --pid: inspect a running process owned by the same user.\n"
+                L"Use the x64 inspector for 64-bit targets. Reports are saved beside MemoryInspector.exe.\n");
+            return 0;
+        }
+        DWORD targetPid = GetCurrentProcessId();
+        if (argc != 1)
+        {
+            if (argc != 3 || std::wstring(argv[1]) != L"--pid")
+                throw std::runtime_error("Usage: MemoryInspector.exe [--pid <PID>]. Use --help for details.");
+            targetPid = ParsePid(argv[2]);
+        }
+        Handle target(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, targetPid));
+        if (!target.value)
+            Fail(L"OpenProcess (target must be running and accessible to this user)");
+        RequireRunning(target.value);
+        const Identity identity = ReadIdentity(target.value);
+        const unsigned architecture = ProcessArchitecture(target.value);
+        if (architecture > sizeof(void*) * 8)
+            throw std::runtime_error("A 32-bit inspector cannot inspect a 64-bit target. Run the x64 MemoryInspector.exe.");
+        std::vector<std::wstring> warnings;
+        std::vector<wchar_t> pathBuffer(32768);
+        const DWORD pathLength = GetModuleFileNameW(nullptr, pathBuffer.data(), static_cast<DWORD>(pathBuffer.size()));
+        if (!pathLength || pathLength >= pathBuffer.size())
+            Fail(L"GetModuleFileNameW", pathLength ? ERROR_INSUFFICIENT_BUFFER : GetLastError());
+        const std::wstring inspectorPath(pathBuffer.data(), pathLength);
+        const std::wstring outputDirectory = inspectorPath.substr(0, inspectorPath.find_last_of(L'\\') + 1);
+        DWORD executableLength = static_cast<DWORD>(pathBuffer.size());
+        if (!QueryFullProcessImageNameW(target.value, 0, pathBuffer.data(), &executableLength))
+            Fail(L"QueryFullProcessImageNameW");
+        const std::wstring executable(pathBuffer.data(), executableLength);
+        const std::wstring application = executable.substr(0, executable.find_last_of(L'\\') + 1);
+        const UINT windowsLength = GetWindowsDirectoryW(pathBuffer.data(), static_cast<UINT>(pathBuffer.size()));
+        if (!windowsLength || windowsLength >= pathBuffer.size())
+            Fail(L"GetWindowsDirectoryW", windowsLength ? ERROR_INSUFFICIENT_BUFFER : GetLastError());
+        const std::wstring windows(pathBuffer.data(), windowsLength);
+        wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD machineLength = static_cast<DWORD>(std::size(machine));
+        if (!GetComputerNameW(machine, &machineLength))
+            Fail(L"GetComputerNameW");
+        OSVERSIONINFOEXW os{};
+        os.dwOSVersionInfoSize = sizeof(os);
+#pragma warning(push)
+#pragma warning(disable: 4996)
+        const BOOL versionAvailable = GetVersionExW(reinterpret_cast<OSVERSIONINFOW*>(&os));
+#pragma warning(pop)
+        if (!versionAvailable)
+            Fail(L"GetVersionExW");
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (!GlobalMemoryStatusEx(&memory))
+            Fail(L"GlobalMemoryStatusEx");
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        std::uint64_t pageFilePages = 0;
+        const BOOL pageFilesAvailable = EnumPageFilesW(CountPageFiles, &pageFilePages);
+        if (!pageFilesAvailable)
+            warnings.push_back(ErrorText(L"EnumPageFilesW", GetLastError()));
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        counters.cb = sizeof(counters);
+        if (!GetProcessMemoryInfo(target.value, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+            sizeof(counters)))
+            Fail(L"GetProcessMemoryInfo");
+        const AddressSpace addressSpace = ReadAddressSpace(target.value, architecture);
+        const auto modules = ReadModules(target.value, architecture, windows, application, warnings);
+        RequireRunning(target.value);
+        const auto microsoftCount = std::count_if(modules.begin(), modules.end(),
+            [](const Module& module) { return module.microsoft; });
+        const auto injectedCount = std::count_if(modules.begin(), modules.end(),
+            [](const Module& module) { return !module.reasons.empty(); });
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t timestamp[32]{};
+        swprintf_s(timestamp, L"%04u%02u%02u_%02u%02u%02u", now.wYear, now.wMonth, now.wDay,
+            now.wHour, now.wMinute, now.wSecond);
+        const std::wstring osName = os.wProductType != VER_NT_WORKSTATION ? L"Windows Server" :
+            os.dwBuildNumber >= 22000 ? L"Windows 11" : L"Windows 10";
+        const std::wstring osVersion = osName + L" " + std::to_wstring(os.dwMajorVersion) + L"." +
+            std::to_wstring(os.dwMinorVersion) + L" (Build " + std::to_wstring(os.dwBuildNumber) + L")";
+        const std::wstring account = identity.domain.empty() ? identity.user : identity.domain + L"\\" + identity.user;
+        std::wostringstream report;
+        report.imbue(std::locale::classic());
+        report << L"Memory Inspector\nCaptured (local time): " << timestamp
+            << L"\nScope: " << (targetPid == GetCurrentProcessId() ? L"current process" : L"external same-user process")
+            << L"\nInspector Architecture: " << sizeof(void*) * 8 << L"-bit\n\n"
+            << L"Environment\n-----------\nComputer Name: " << machine
+            << L"\nUser Name: " << identity.user << L"\nDomain: " << identity.domain
+            << L"\nProcess Integrity Level: " << identity.integrity << L"\nOperating System: " << osVersion
+            << L"\nOS Build: " << os.dwBuildNumber << L"\nPhysical RAM: " << Mb(memory.ullTotalPhys)
+            << L" MB\nPage File Size: "
+            << (pageFilesAvailable ? Mb(pageFilePages * system.dwPageSize) + L" MB" : L"Unavailable (see warnings)")
+            << L"\nSystem Commit Limit: " << Mb(memory.ullTotalPageFile) << L" MB\n\n"
+            << L"Process Information\n-------------------\nName: " << FileName(executable)
+            << L"\nPID: " << targetPid << L"\nArchitecture: " << architecture
+            << L"-bit\nPath: " << executable << L"\nOperating System: " << osVersion
+            << L"\nUser: " << account << L"\n\n"
+            << L"Memory Usage\n------------\nWorking Set: " << Mb(counters.WorkingSetSize)
+            << L" MB\nPeak Working Set: " << Mb(counters.PeakWorkingSetSize)
+            << L" MB\nPrivate Bytes: " << Mb(counters.PrivateUsage)
+            << L" MB\nPagefile Usage: " << Mb(counters.PagefileUsage)
+            << L" MB\nPeak Pagefile Usage: " << Mb(counters.PeakPagefileUsage)
+            << L" MB\nVirtual Size: " << Mb(addressSpace.reserved + addressSpace.committed)
+            << L" MB\nVirtual Committed: " << Mb(addressSpace.committed)
+            << L" MB\nVirtual Reserved: " << Mb(addressSpace.reserved)
+            << L" MB\nPaged Pool: " << Mb(counters.QuotaPagedPoolUsage)
+            << L" MB\nNon-Paged Pool: " << Mb(counters.QuotaNonPagedPoolUsage)
+            << L" MB\nNote: Pagefile Usage is process commit charge, not bytes physically in the page file.\n"
+            << L"Virtual Size is committed + reserved address space, excluding free regions.\n"
+            << L"Measurements are sequential snapshots; the target is not suspended.\n"
+            << (targetPid == GetCurrentProcessId() ? L"Self-inspection includes this utility's own overhead.\n\n" :
+                L"External inspection does not load diagnostic code into the target.\n\n")
+            << L"Module Summary\n--------------\nTotal Modules: " << modules.size()
+            << L"\nMicrosoft Modules: " << microsoftCount
+            << L"\nNon-Microsoft Modules: " << modules.size() - microsoftCount
+            << L"\nPotentially Injected: " << injectedCount
+            << L"\nMicrosoft classification uses CompanyName metadata, not signature verification.\n"
+            << L"Non-Microsoft count includes modules with unavailable company metadata.\n\n"
+            << L"CLR Detection\n-------------\n";
+        bool clrFound = false;
+        for (const auto& module : modules)
+        {
+            const auto name = Lower(module.name);
+            if (name == L"clr.dll" || name == L"mscorwks.dll" || name == L"coreclr.dll")
+            {
+                report << L"CLR Runtime Detected: " << module.name << L"\nCLR Version: " << module.version.file << L"\n";
+                clrFound = true;
+            }
+        }
+        if (!clrFound) report << L"No CLR runtime detected.\n";
+        report << L"\nFull Module List\n----------------\n";
+        for (const auto& module : modules) PrintModule(report, module, architecture);
+        report << L"Potentially Injected Modules\n---------------------------\n"
+            << L"Heuristics only: flags do not prove injection, malware, or memory-usage causation.\n"
+            << L"Legitimate dependencies may be flagged; in-process software may also go undetected.\n\n";
+        if (!injectedCount) report << L"None detected by the configured heuristics.\n\n";
+        for (const auto& module : modules)
+            if (!module.reasons.empty()) PrintModule(report, module, architecture);
+        std::vector<const Module*> largest;
+        for (const auto& module : modules) largest.push_back(&module);
+        std::stable_sort(largest.begin(), largest.end(),
+            [](const Module* left, const Module* right) { return left->size > right->size; });
+        report << L"Largest Modules\n---------------\nImage sizes, not resident/private memory; do not sum as process memory usage.\n";
+        for (const auto module : largest)
+            report << module->name << L" "
+                << (module->size ? Mb(*module->size) + L" MB" : L"Unavailable (see warnings)") << L"\n";
+        report << L"\nWarnings\n--------\n";
+        if (warnings.empty()) report << L"None.\n";
+        for (const auto& warning : warnings) report << warning << L"\n";
+        const std::wstring text = report.str();
+        PrintConsole(text);
+        std::wostringstream csv;
+        csv.imbue(std::locale::classic());
+        csv << L"ModuleName,SizeMB,Company,Version,Path,SuspectedInjected\r\n";
+        for (const auto& module : modules)
+            csv << CsvField(module.name) << L"," << (module.size ? Mb(*module.size) : L"")
+                << L"," << CsvField(module.version.company)
+                << L"," << CsvField(module.version.file) << L"," << CsvField(module.path) << L","
+                << (module.reasons.empty() ? L"false" : L"true") << L"\r\n";
+
+        const std::wstring csvPath = outputDirectory + L"Modules.csv";
+        const ULONGLONG stagingId = GetTickCount64();
+        std::wstring reportTemp;
+        std::wstring csvTemp;
+        bool reportStaged = false;
+        bool csvStaged = false;
+        for (unsigned attempt = 0; attempt < 100; ++attempt)
+        {
+            reportTemp = outputDirectory + L".MemoryInspectorReport_" +
+                std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(stagingId) +
+                L"_" + std::to_wstring(attempt) + L".tmp";
+            if (WriteExport(reportTemp, text, false))
+            {
+                reportStaged = true;
+                break;
+            }
+        }
+        if (!reportStaged)
+            throw std::runtime_error("Cannot create a unique staged report after 100 attempts.");
+
+        for (unsigned attempt = 0; attempt < 100; ++attempt)
+        {
+            csvTemp = outputDirectory + L".MemoryInspectorModules_" +
+                std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(stagingId) +
+                L"_" + std::to_wstring(attempt) + L".tmp";
+            if (WriteExport(csvTemp, csv.str(), false))
+            {
+                csvStaged = true;
+                break;
+            }
+        }
+        if (!csvStaged)
+        {
+            DeleteFileW(reportTemp.c_str());
+            throw std::runtime_error("Cannot create a unique staged CSV after 100 attempts.");
+        }
+
+        const std::wstring reportStem = outputDirectory + L"MemoryReport_" + machine + L"_" + timestamp;
+        std::wstring reportPath;
+        bool reportCommitted = false;
+        for (unsigned attempt = 0; attempt < 100; ++attempt)
+        {
+            reportPath = reportStem + (attempt ? L"_" + std::to_wstring(attempt) : L"") + L".txt";
+            if (MoveFileW(reportTemp.c_str(), reportPath.c_str()))
+            {
+                reportCommitted = true;
+                break;
+            }
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+            {
+                DeleteFileW(reportTemp.c_str());
+                DeleteFileW(csvTemp.c_str());
+                throw std::runtime_error(Utf8(reportPath + L": " + ErrorText(L"MoveFileW", error)));
+            }
+        }
+        if (!reportCommitted)
+        {
+            DeleteFileW(reportTemp.c_str());
+            DeleteFileW(csvTemp.c_str());
+            throw std::runtime_error("Cannot create a unique report filename after 100 attempts.");
+        }
+
+        if (!MoveFileExW(csvTemp.c_str(), csvPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            const DWORD error = GetLastError();
+            DeleteFileW(reportPath.c_str());
+            DeleteFileW(csvTemp.c_str());
+            throw std::runtime_error(Utf8(csvPath + L": " + ErrorText(L"MoveFileExW", error)));
+        }
+
+        PrintConsole(L"\nReport exported: " + reportPath + L"\n");
+        PrintConsole(L"CSV exported: " + csvPath + L"\n");
+        return warnings.empty() ? 0 : 2;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "MemoryInspector error: " << error.what() << "\n";
+        return 1;
+    }
+}
