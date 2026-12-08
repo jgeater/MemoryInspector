@@ -30,6 +30,9 @@ int main()
 		Check(ParsePid(L"4294967295") == (std::numeric_limits<DWORD>::max)(), "Maximum PID");
 		Check(OptionEquals(L"--PID", L"--pid"), "Case-insensitive option compare");
 		Check(ParseMinutes(L"5") == 5, "Observation duration minutes");
+		Check(IsBlank(L""), "Empty string is blank");
+		Check(IsBlank(L" \t\r\n"), "Whitespace-only string is blank");
+		Check(!IsBlank(L"Unavailable"), "Non-whitespace string is not blank");
 		for (const auto invalid : { L"", L"0", L"-1", L"1.5", L"12x" })
 		{
 			bool rejected = false;
@@ -58,6 +61,25 @@ int main()
 		Check(!IsWithin(L"D:\\app.dll", L"C:\\"), "Other drive");
 		Check(!IsWithin(L"C:\\app.dll", L""), "Empty directory");
 		Check(IsWithin(L"\\\\server\\share\\app.dll", L"\\\\server\\share"), "UNC path");
+		Check(NormalizeModulePathForFileApis(L"\\SystemRoot\\System32\\kernel32.dll", L"C:\\Windows") ==
+			L"C:\\Windows\\System32\\kernel32.dll", "SystemRoot path normalized to Windows directory");
+		Check(NormalizeModulePathForFileApis(L"\\??\\C:\\Windows\\System32\\kernel32.dll", L"C:\\Windows") ==
+			L"C:\\Windows\\System32\\kernel32.dll", "NT path prefix removed");
+		Check(StripNumericDllAliasSuffix(L"C:\\Windows\\System32\\CsXumd32_21408.dll") ==
+			L"C:\\Windows\\System32\\CsXumd32.dll", "Numeric DLL alias suffix stripped");
+		Check(StripNumericDllAliasSuffix(L"C:\\Windows\\System32\\ControlLib32.dll").empty(), "Non-aliased DLL unchanged");
+		const auto aliasCandidates = VersionPathCandidates(L"C:\\Windows\\System32\\CsXumd32_21408.dll", L"C:\\Windows", 32);
+		auto hasCandidate = [&](const std::wstring& candidate)
+		{
+			return std::any_of(aliasCandidates.begin(), aliasCandidates.end(), [&](const std::wstring& value)
+				{ return CompareStringOrdinal(value.c_str(), -1, candidate.c_str(), -1, TRUE) == CSTR_EQUAL; });
+		};
+		Check(hasCandidate(L"C:\\Windows\\System32\\CsXumd32_21408.dll"), "Alias candidates include original path");
+		Check(hasCandidate(L"C:\\Windows\\System32\\CsXumd32.dll"), "Alias candidates include stripped System32 path");
+		Check(hasCandidate(L"C:\\Windows\\SysWOW64\\CsXumd32_21408.dll"), "Alias candidates include SysWOW64 path");
+		Check(hasCandidate(L"C:\\Windows\\SysWOW64\\CsXumd32.dll"), "Alias candidates include stripped SysWOW64 path");
+		Check(hasCandidate(L"C:\\Windows\\Sysnative\\CsXumd32_21408.dll"), "Alias candidates include Sysnative path");
+		Check(hasCandidate(L"C:\\Windows\\Sysnative\\CsXumd32.dll"), "Alias candidates include stripped Sysnative path");
 		Check(Candidate(L"kernel32.dll", L"C:\\Windows\\System32\\kernel32.dll", L"Microsoft Corporation").reasons.empty(), "Windows module not flagged");
 		Check(Candidate(L"app.dll", L"C:\\Tools\\Inspector\\app.dll", L"Example Company").reasons.empty(), "Application dependency not flagged");
 		Check(Candidate(L"other.dll", L"D:\\Vendor\\other.dll", L"Example Company").reasons.size() == 1, "Rule A");

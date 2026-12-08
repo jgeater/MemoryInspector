@@ -27,6 +27,7 @@ where `N` increments with each local build on that date.
 - `--pid` argument matching is now case-insensitive.
 - Module export file naming is now `Modules_<PID>.csv`.
 - Report and CSV exports are staged before final placement.
+- Added MIT license details and executable copyright metadata.
 
 ## Usage
 
@@ -81,9 +82,10 @@ Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warni
 - `SizeMB`: PE image size reported by `GetModuleInformation`, in MB using 1,048,576 bytes per MB.
 - `ResidentWorkingSetMB`: estimated resident bytes from the module's image range currently reported by `QueryWorkingSetEx`, in MB. Shared pages are included; this is not private or exclusive memory usage.
 - `PeakResidentWorkingSetMB`: highest resident value observed by repeated `QueryWorkingSetEx` snapshots during collection, in MB. This is an observed collection peak, not a Windows lifetime historical peak.
-- `Company`: CompanyName value from Windows version resources, or `Unavailable` when no metadata is available.
+- `Company`: `CompanyName` value from Windows version resources. If `CompanyName` is blank or unavailable, `LegalCopyright` is used when present; otherwise `Unavailable`.
 - `Version`: FileVersion value from Windows version resources, or `Unavailable` when no metadata is available.
-- `Path`: full executable or module path reported for the loaded module, or an empty value when unavailable.
+- `Product`: ProductName value from Windows version resources, or `Unavailable` when no metadata is available.
+- `Path`: full executable or module path reported for the loaded module, or an empty value when unavailable. NT-style paths (for example `\Device\...` or `\SystemRoot\...`) are normalized to DOS-style paths when possible.
 - `WindowsHotpatch`: `true` when the module name or path contains recognized Windows hotpatch indicators; otherwise `false`.
 - `SuspectedInjected`: `true` when any configured Rule A, B, or C matches; otherwise `false`. Hotpatch modules always have `SuspectedInjected=false`.
 
@@ -129,16 +131,20 @@ A module is labeled `POTENTIALLY INJECTED` when **any one** of these rules match
   - the actual Windows directory, and
   - the inspected process application directory.
   Path checks are case-insensitive and require a directory boundary match.
-- **Rule B (CompanyName vendor match):** version-resource `CompanyName` contains one
-  of the configured security/monitoring vendor strings (case-insensitive).
+- **Rule B (Company vendor match):** the reported company field (CompanyName, with
+  LegalCopyright fallback when CompanyName is blank/unavailable) contains one of the
+  configured security/monitoring vendor strings (case-insensitive).
 - **Rule C (module name pattern):** module base filename contains one of the configured
   name patterns (case-insensitive).
 
 If multiple rules match, all matched reasons are printed under that module in the
-report. Version resources are read using their language translations; missing metadata
-is displayed as unavailable. Microsoft classification uses CompanyName containing
-"Microsoft", not a verified digital signature; unavailable company metadata is counted
-with non-Microsoft modules.
+report. Version resources are read using their language translations; module paths are
+normalized from NT device forms when possible before metadata lookup, and 32-bit
+System32 alias names such as `*_12345.dll` are retried with stripped suffix plus
+SysWOW64 and Sysnative fallback paths when present; missing metadata is displayed as
+unavailable. Microsoft classification uses the reported company field
+(CompanyName with LegalCopyright fallback) containing "Microsoft", not a verified
+digital signature; unavailable company metadata is counted with non-Microsoft modules.
 
 A flag does NOT prove injection, malicious behavior or memory-usage causation.
 Legitimate plug-ins can be flagged; software without matching paths/names/company
@@ -202,3 +208,9 @@ Tests verify the target PID/path, known memory allocation, target module list,
 Rule A application-directory selection, address width, output location, argument
 validation, help and exited-process errors. The fixture is stopped and test
 exports are removed at completion.
+
+## License
+
+MIT License. See `LICENSE.txt`.
+
+Copyright (c) 2026 James Geater.

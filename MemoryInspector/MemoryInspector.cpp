@@ -24,6 +24,7 @@
 
 namespace
 {
+    // Minimal RAII wrapper for Win32 HANDLE values used throughout collection.
     struct Handle
     {
         explicit Handle(HANDLE value) : value(value) {}
@@ -67,6 +68,7 @@ namespace
         throw std::runtime_error(Utf8(ErrorText(operation, error)));
     }
 
+    // Strict decimal parser so malformed CLI input fails with explicit errors.
     DWORD ParsePid(const std::wstring& text)
     {
         DWORD result = 0;
@@ -86,6 +88,7 @@ namespace
         return result;
     }
 
+    // Parse --observe minutes and guard conversions to milliseconds.
     std::uint64_t ParseMinutes(const std::wstring& text)
     {
         if (text.empty())
@@ -154,6 +157,12 @@ namespace
         return value;
     }
 
+    bool IsBlank(const std::wstring& text)
+    {
+        return std::all_of(text.begin(), text.end(),
+            [](wchar_t c) { return std::iswspace(static_cast<wint_t>(c)) != 0; });
+    }
+
     bool OptionEquals(const wchar_t* actual, const wchar_t* expected)
     {
         return actual && expected && CompareStringOrdinal(actual, -1, expected, -1, TRUE) == CSTR_EQUAL;
@@ -177,6 +186,112 @@ namespace
                 path[directory.size()] == L'/');
     }
 
+    bool StartsWithInsensitive(const std::wstring& value, const std::wstring& prefix)
+    {
+        return value.size() >= prefix.size() &&
+            CompareStringOrdinal(value.data(), static_cast<int>(prefix.size()),
+                prefix.data(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL;
+    }
+
+    // Convert NT-style module paths to DOS paths where possible so file APIs can resolve metadata.
+    std::wstring NormalizeModulePathForFileApis(const std::wstring& path, const std::wstring& windowsDirectory)
+    {
+        if (path.empty())
+            return path;
+        if (StartsWithInsensitive(path, L"\\\\?\\"))
+            return path.substr(4);
+        if (StartsWithInsensitive(path, L"\\??\\"))
+            return path.substr(4);
+        constexpr const wchar_t* systemRootPrefix = L"\\SystemRoot\\";
+        const size_t systemRootPrefixLength = wcslen(systemRootPrefix);
+        if (StartsWithInsensitive(path, systemRootPrefix))
+            return windowsDirectory + L"\\" + path.substr(systemRootPrefixLength);
+        if (!StartsWithInsensitive(path, L"\\Device\\"))
+            return path;
+
+        for (wchar_t drive = L'A'; drive <= L'Z'; ++drive)
+        {
+            const std::wstring dosDevice = std::wstring(1, drive) + L":";
+            wchar_t targets[32768]{};
+            const DWORD targetLength = QueryDosDeviceW(dosDevice.c_str(), targets,
+                static_cast<DWORD>(std::size(targets)));
+            if (!targetLength)
+                continue;
+            for (const wchar_t* target = targets; *target; target += wcslen(target) + 1)
+            {
+                const std::wstring devicePath(target);
+                if (!StartsWithInsensitive(path, devicePath))
+                    continue;
+                if (path.size() > devicePath.size() && path[devicePath.size()] != L'\\')
+                    continue;
+                return dosDevice + path.substr(devicePath.size());
+            }
+        }
+
+        return path;
+    }
+
+    // Some transient modules are reported as baseName_<number>.dll; strip the numeric suffix for fallback probes.
+    std::wstring StripNumericDllAliasSuffix(const std::wstring& path)
+    {
+        const size_t separator = path.find_last_of(L"\\/");
+        const size_t extension = path.find_last_of(L'.');
+        if (extension == std::wstring::npos || (separator != std::wstring::npos && extension <= separator + 1))
+            return {};
+        if (CompareStringOrdinal(path.data() + extension, -1, L".dll", -1, TRUE) != CSTR_EQUAL)
+            return {};
+        const size_t underscore = path.rfind(L'_', extension - 1);
+        if (underscore == std::wstring::npos || (separator != std::wstring::npos && underscore <= separator + 1))
+            return {};
+        if (underscore + 1 >= extension)
+            return {};
+        if (!std::all_of(path.begin() + static_cast<std::ptrdiff_t>(underscore + 1),
+            path.begin() + static_cast<std::ptrdiff_t>(extension),
+            [](wchar_t c) { return c >= L'0' && c <= L'9'; }))
+            return {};
+        return path.substr(0, underscore) + path.substr(extension);
+    }
+
+    // Build an ordered set of fallback paths for version-resource lookups.
+    // 32-bit runs may need SysWOW64/Sysnative alternatives for System32 modules.
+    std::vector<std::wstring> VersionPathCandidates(const std::wstring& path,
+        const std::wstring& windowsDirectory, unsigned architecture)
+    {
+        std::vector<std::wstring> candidates;
+        const std::wstring system32 = windowsDirectory + L"\\System32";
+        const auto addCandidate = [&](const std::wstring& candidate)
+        {
+            if (candidate.empty())
+                return;
+            for (const auto& existing : candidates)
+            {
+                if (CompareStringOrdinal(existing.c_str(), -1, candidate.c_str(), -1, TRUE) == CSTR_EQUAL)
+                    return;
+            }
+            candidates.push_back(candidate);
+        };
+
+        const auto addPathFamily = [&](const std::wstring& candidate)
+        {
+            addCandidate(candidate);
+            const auto stripped = StripNumericDllAliasSuffix(candidate);
+            addCandidate(stripped);
+            if (architecture == 32 && IsWithin(candidate, system32))
+            {
+                const std::wstring suffix = candidate.substr(system32.size());
+                const std::wstring wow64Path = windowsDirectory + L"\\SysWOW64" + suffix;
+                const std::wstring sysnativePath = windowsDirectory + L"\\Sysnative" + suffix;
+                addCandidate(wow64Path);
+                addCandidate(StripNumericDllAliasSuffix(wow64Path));
+                addCandidate(sysnativePath);
+                addCandidate(StripNumericDllAliasSuffix(sysnativePath));
+            }
+        };
+
+        addPathFamily(path);
+        return candidates;
+    }
+
     struct Version
     {
         std::wstring company = L"Unavailable";
@@ -198,68 +313,109 @@ namespace
         bool hotpatch = false;
     };
 
-    Version ReadVersion(const std::wstring& path, std::vector<std::wstring>& warnings)
+    // Probe version metadata through fallback candidates and warn only on unexpected failures.
+    Version ReadVersion(const std::wstring& path, const std::wstring& windowsDirectory,
+        unsigned architecture, std::vector<std::wstring>& warnings)
     {
         Version result;
-        DWORD unused = 0;
-        const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
-        if (!size)
+        const auto candidates = VersionPathCandidates(path, windowsDirectory, architecture);
+        bool noVersionResource = false;
+        DWORD firstUnexpectedError = ERROR_SUCCESS;
+        const wchar_t* firstUnexpectedOperation = nullptr;
+
+        for (const auto& candidate : candidates)
         {
-            const DWORD error = GetLastError();
-            if (error != ERROR_RESOURCE_DATA_NOT_FOUND && error != ERROR_RESOURCE_TYPE_NOT_FOUND &&
-                error != ERROR_RESOURCE_NAME_NOT_FOUND && error != ERROR_RESOURCE_LANG_NOT_FOUND)
-                warnings.push_back(path + L": " + ErrorText(L"GetFileVersionInfoSizeW", error));
-            else
-                result.company = result.file = result.product = L"Unavailable (no version resource)";
-            return result;
-        }
-        std::vector<BYTE> data(size);
-        if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()))
-        {
-            warnings.push_back(path + L": " + ErrorText(L"GetFileVersionInfoW", GetLastError()));
-            return result;
-        }
-        struct Translation { WORD language; WORD codePage; };
-        Translation* translations = nullptr;
-        UINT translationSize = 0;
-        std::vector<Translation> languages;
-        if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
-            reinterpret_cast<void**>(&translations), &translationSize))
-            languages.assign(translations, translations + translationSize / sizeof(Translation));
-        languages.push_back({ 0x0409, 0x04b0 });
-        languages.push_back({ 0x0409, 0x04e4 });
-        const auto read = [&](const wchar_t* key)
-        {
-            for (const auto& language : languages)
+            DWORD unused = 0;
+            const DWORD size = GetFileVersionInfoSizeW(candidate.c_str(), &unused);
+            if (!size)
             {
-                wchar_t query[128]{};
-                swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s",
-                    language.language, language.codePage, key);
-                wchar_t* value = nullptr;
-                UINT length = 0;
-                if (VerQueryValueW(data.data(), query, reinterpret_cast<void**>(&value), &length) &&
-                    length > 1 && value[0])
-                    return std::wstring(value, wcsnlen_s(value, length));
+                const DWORD error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                    continue;
+                if (error == ERROR_RESOURCE_DATA_NOT_FOUND || error == ERROR_RESOURCE_TYPE_NOT_FOUND ||
+                    error == ERROR_RESOURCE_NAME_NOT_FOUND || error == ERROR_RESOURCE_LANG_NOT_FOUND)
+                {
+                    noVersionResource = true;
+                    continue;
+                }
+                if (!firstUnexpectedError)
+                {
+                    firstUnexpectedError = error;
+                    firstUnexpectedOperation = L"GetFileVersionInfoSizeW";
+                }
+                continue;
             }
-            return std::wstring(L"Unavailable (field not present)");
-        };
-        result.company = read(L"CompanyName");
-        result.product = read(L"ProductName");
-        result.file = read(L"FileVersion");
-        VS_FIXEDFILEINFO* fixed = nullptr;
-        UINT fixedSize = 0;
-        if (result.file.find(L"Unavailable") == 0 &&
-            VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedSize) &&
-            fixedSize >= sizeof(VS_FIXEDFILEINFO) && fixed->dwSignature == 0xfeef04bd)
-        {
-            result.file = std::to_wstring(HIWORD(fixed->dwFileVersionMS)) + L"." +
-                std::to_wstring(LOWORD(fixed->dwFileVersionMS)) + L"." +
-                std::to_wstring(HIWORD(fixed->dwFileVersionLS)) + L"." +
-                std::to_wstring(LOWORD(fixed->dwFileVersionLS));
+
+            std::vector<BYTE> data(size);
+            if (!GetFileVersionInfoW(candidate.c_str(), 0, size, data.data()))
+            {
+                const DWORD error = GetLastError();
+                if (!firstUnexpectedError)
+                {
+                    firstUnexpectedError = error;
+                    firstUnexpectedOperation = L"GetFileVersionInfoW";
+                }
+                continue;
+            }
+
+            struct Translation { WORD language; WORD codePage; };
+            Translation* translations = nullptr;
+            UINT translationSize = 0;
+            std::vector<Translation> languages;
+            if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
+                reinterpret_cast<void**>(&translations), &translationSize))
+                languages.assign(translations, translations + translationSize / sizeof(Translation));
+            languages.push_back({ 0x0409, 0x04b0 });
+            languages.push_back({ 0x0409, 0x04e4 });
+            const auto read = [&](const wchar_t* key)
+            {
+                for (const auto& language : languages)
+                {
+                    wchar_t query[128]{};
+                    swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s",
+                        language.language, language.codePage, key);
+                    wchar_t* value = nullptr;
+                    UINT length = 0;
+                    if (VerQueryValueW(data.data(), query, reinterpret_cast<void**>(&value), &length) &&
+                        length > 1 && value[0])
+                        return std::wstring(value, wcsnlen_s(value, length));
+                }
+                return std::wstring(L"Unavailable (field not present)");
+            };
+            result.company = read(L"CompanyName");
+            if (result.company.find(L"Unavailable") == 0 || IsBlank(result.company))
+            {
+                const auto copyright = read(L"LegalCopyright");
+                if (!(copyright.find(L"Unavailable") == 0 || IsBlank(copyright)))
+                    result.company = copyright;
+            }
+            result.product = read(L"ProductName");
+            result.file = read(L"FileVersion");
+            VS_FIXEDFILEINFO* fixed = nullptr;
+            UINT fixedSize = 0;
+            if (result.file.find(L"Unavailable") == 0 &&
+                VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixedSize) &&
+                fixedSize >= sizeof(VS_FIXEDFILEINFO) && fixed->dwSignature == 0xfeef04bd)
+            {
+                result.file = std::to_wstring(HIWORD(fixed->dwFileVersionMS)) + L"." +
+                    std::to_wstring(LOWORD(fixed->dwFileVersionMS)) + L"." +
+                    std::to_wstring(HIWORD(fixed->dwFileVersionLS)) + L"." +
+                    std::to_wstring(LOWORD(fixed->dwFileVersionLS));
+            }
+            return result;
         }
+
+        if (noVersionResource)
+            result.company = result.file = result.product = L"Unavailable (no version resource)";
+        else if (firstUnexpectedError)
+            warnings.push_back(path + L": " + ErrorText(firstUnexpectedOperation, firstUnexpectedError));
+
         return result;
     }
 
+    // Apply module classification in priority order:
+    // 1) Windows hotpatch modules are identified first and excluded from injected heuristics.
+    // 2) Remaining modules are evaluated by Rule A/B/C and flagged as potentially injected.
     void Classify(Module& module, const std::wstring& windows, const std::wstring& application)
     {
         const auto name = Lower(module.name);
@@ -304,6 +460,8 @@ namespace
         module.microsoft = company.find(L"microsoft") != std::wstring::npos;
     }
 
+    // Estimate a module's resident working-set usage by walking its image range page-by-page.
+    // QueryWorkingSetEx reports whether each probed page is currently resident in this process.
     std::optional<std::uint64_t> ReadResidentBytes(HANDLE process, const Module& module,
         DWORD pageSize, std::vector<std::wstring>& warnings, bool reportFailures = true)
     {
@@ -348,6 +506,7 @@ namespace
         std::vector<HMODULE> handles(128);
         DWORD needed = 0;
         bool complete = false;
+        // Module lists can change while enumerating, so retry with resized buffers until stable.
         for (int attempt = 0; attempt < 8; ++attempt)
         {
             const DWORD capacity = static_cast<DWORD>(handles.size() * sizeof(HMODULE));
@@ -384,9 +543,9 @@ namespace
             }
             else
             {
-                module.path.assign(path.data(), length);
+                module.path = NormalizeModulePathForFileApis(std::wstring(path.data(), length), windows);
                 module.name = FileName(module.path);
-                module.version = ReadVersion(module.path, warnings);
+                module.version = ReadVersion(module.path, windows, architecture, warnings);
             }
             MODULEINFO info{};
             if (!GetModuleInformation(process, handle, &info, sizeof(info)))
@@ -724,6 +883,8 @@ int wmain(int argc, wchar_t* argv[])
 
         if (observeEnabled)
         {
+            // Observation mode refreshes modules/resident usage roughly every second
+            // until timeout or target exit, carrying peak values across snapshots.
             for (;;)
             {
                 const DWORD waitStatus = WaitForSingleObject(target.value, 1000);
@@ -963,18 +1124,21 @@ int wmain(int argc, wchar_t* argv[])
         PrintConsole(text);
         std::wostringstream csv;
         csv.imbue(std::locale::classic());
-        csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,PeakResidentWorkingSetMB,Company,Version,Path,WindowsHotpatch,SuspectedInjected\r\n";
+        csv << L"ModuleName,SizeMB,ResidentWorkingSetMB,PeakResidentWorkingSetMB,Company,Version,Product,Path,WindowsHotpatch,SuspectedInjected\r\n";
         for (const auto& module : modules)
             csv << CsvField(module.name) << L"," << (module.size ? Mb(*module.size) : L"")
                 << L"," << (module.residentBytes ? Mb(*module.residentBytes) : L"")
                 << L"," << (module.peakResidentBytes ? Mb(*module.peakResidentBytes) : L"")
                 << L"," << CsvField(module.version.company)
-                << L"," << CsvField(module.version.file) << L"," << CsvField(module.path) << L","
+                << L"," << CsvField(module.version.file)
+                << L"," << CsvField(module.version.product) << L"," << CsvField(module.path) << L","
                 << (module.hotpatch ? L"true" : L"false") << L","
                 << (module.reasons.empty() ? L"false" : L"true") << L"\r\n";
 
         const std::wstring csvPath = outputDirectory + L"Modules_" + std::to_wstring(targetPid) + L".csv";
         const ULONGLONG stagingId = GetTickCount64();
+        // Export transaction: stage report/CSV first, then commit both; if CSV commit fails,
+        // remove the newly created report to avoid leaving a partial export set.
         std::wstring reportTemp;
         std::wstring csvTemp;
         bool reportStaged = false;
