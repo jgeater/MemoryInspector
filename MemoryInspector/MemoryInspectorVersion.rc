@@ -1,6 +1,8 @@
 #include <winresrc.h>
 #include "BuildVersionGenerated.h"
 
+IDI_MAINICON ICON "Discover.ico"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION VER_FILEVERSION
  PRODUCTVERSION VER_PRODUCTVERSION

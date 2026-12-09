@@ -28,6 +28,7 @@ where `N` increments with each local build on that date.
 - Module export file naming is now `Modules_<PID>.csv`.
 - Report and CSV exports are staged before final placement.
 - Added MIT license details and executable copyright metadata.
+- Set executable icon from `MemoryInspector/Discover.ico`.
 
 ## Usage
 
