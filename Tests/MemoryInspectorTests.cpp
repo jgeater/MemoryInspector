@@ -106,6 +106,16 @@ int main()
 		Check(!Candidate(L"unknown.dll", L"", L"Unavailable").microsoft, "Missing company classification");
 		Check(Candidate(L"agent.dll", L"C:\\Windows\\agent.dll", L"MICROSOFT CORPORATION").microsoft, "Case-insensitive Microsoft classification");
 		Check(CsvField(L"a,\"b\"\r\nc") == L"\"a,\"\"b\"\"\r\nc\"", "CSV escaping");
+		Check(CsvField(L"=1+1") == L"\"'=1+1\"", "CSV formula injection neutralized");
+		Check(CsvField(L"  @SUM(A1:A2)") == L"\"'  @SUM(A1:A2)\"", "CSV formula with leading whitespace neutralized");
+		Check(CsvField(L"\r\n+SUM(A1:A2)") == L"\"'\r\n+SUM(A1:A2)\"", "CSV formula with CR/LF whitespace neutralized");
+		Check(CsvField(L"Normal.dll") == L"\"Normal.dll\"", "Ordinary CSV text unchanged");
+		Check(NormalizeModulePathForFileApis(L"\\\\?\\UNC\\Server\\Share\\app.dll", L"C:\\Windows") ==
+			L"\\\\Server\\Share\\app.dll", "Extended UNC path normalized");
+		Check(NormalizeModulePathForFileApis(L"\\??\\UNC\\Server\\Share\\app.dll", L"C:\\Windows") ==
+			L"\\\\Server\\Share\\app.dll", "NT UNC path normalized");
+		Check(ResidentBytesForPage(4096, 0, 4096) == 4096, "Resident page-aligned image accounting");
+		Check(ResidentBytesForPage(5000, 4096, 4096) == 904, "Resident partial final-page accounting");
 		Check(FileName(L"C:\\Tools\\app.dll") == L"app.dll", "Module basename");
 		Check(Utf8(L"\u00e9\u6d4b") == "\xc3\xa9\xe6\xb5\x8b", "Unicode UTF-8 conversion");
 		std::wostringstream record;

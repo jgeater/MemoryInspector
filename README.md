@@ -90,6 +90,8 @@ Exit codes: 0 = complete; 1 = collection/output failure; 2 = exported with warni
 - `WindowsHotpatch`: `true` when the module name or path contains recognized Windows hotpatch indicators; otherwise `false`.
 - `SuspectedInjected`: `true` when any configured Rule A, B, or C matches; otherwise `false`. Hotpatch modules always have `SuspectedInjected=false`.
 
+Text fields beginning with `=`, `+`, `-`, or `@` (including after leading whitespace) are prefixed with a literal apostrophe in CSV output to prevent spreadsheet formula interpretation.
+
 Resident working-set values can change as Windows trims pages or modules load/unload. Blank `SizeMB` or `ResidentWorkingSetMB` values indicate metadata or measurement was unavailable.
 
 ## Included data

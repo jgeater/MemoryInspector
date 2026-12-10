@@ -198,6 +198,10 @@ namespace
     {
         if (path.empty())
             return path;
+        if (StartsWithInsensitive(path, L"\\\\?\\UNC\\"))
+            return L"\\\\" + path.substr(8);
+        if (StartsWithInsensitive(path, L"\\??\\UNC\\"))
+            return L"\\\\" + path.substr(8);
         if (StartsWithInsensitive(path, L"\\\\?\\"))
             return path.substr(4);
         if (StartsWithInsensitive(path, L"\\??\\"))
@@ -460,6 +464,14 @@ namespace
         module.microsoft = company.find(L"microsoft") != std::wstring::npos;
     }
 
+    std::uint64_t ResidentBytesForPage(std::uint64_t imageSize, std::uint64_t byteOffset,
+        std::uint64_t pageSize)
+    {
+        if (byteOffset >= imageSize)
+            return 0;
+        return (std::min)(imageSize - byteOffset, pageSize);
+    }
+
     // Estimate a module's resident working-set usage by walking its image range page-by-page.
     // QueryWorkingSetEx reports whether each probed page is currently resident in this process.
     std::optional<std::uint64_t> ReadResidentBytes(HANDLE process, const Module& module,
@@ -492,9 +504,16 @@ namespace
                 return {};
             }
 
-            for (const auto& page : pages)
-                if (page.VirtualAttributes.Valid)
-                    residentBytes += pageSize;
+            for (DWORD i = 0; i < count; ++i)
+            {
+                const std::uint64_t byteOffset = (pageOffset + i) * pageSize;
+                if (pages[i].VirtualAttributes.Valid)
+                {
+                    const std::uint64_t remaining = imageSize - byteOffset;
+                    residentBytes += ResidentBytesForPage(imageSize, byteOffset,
+                        static_cast<std::uint64_t>(pageSize));
+                }
+            }
         }
 
         return residentBytes;
@@ -691,6 +710,22 @@ namespace
     std::wstring CsvField(const std::wstring& text)
     {
         std::wstring result = L"\"";
+        bool formulaProtection = false;
+        if (!text.empty())
+        {
+            size_t firstContent = 0;
+            while (firstContent < text.size() &&
+                (std::iswspace(static_cast<wint_t>(text[firstContent])) != 0 ||
+                 text[firstContent] == L'\r' || text[firstContent] == L'\n'))
+                ++firstContent;
+            if (firstContent < text.size())
+            {
+                const wchar_t c = text[firstContent];
+                formulaProtection = c == L'=' || c == L'+' || c == L'-' || c == L'@';
+            }
+        }
+        if (formulaProtection)
+            result += L'\'';
         for (const auto c : text)
         {
             if (c == L'\"') result += L'\"';
@@ -747,9 +782,19 @@ namespace
                 return false;
             throw std::runtime_error(Utf8(path + L": " + ErrorText(L"CreateFileW", error)));
         }
-        WriteBytes(file.value, std::string("\xEF\xBB\xBF") + Utf8(text));
-        if (!FlushFileBuffers(file.value))
-            Fail(L"FlushFileBuffers");
+        try
+        {
+            WriteBytes(file.value, std::string("\xEF\xBB\xBF") + Utf8(text));
+            if (!FlushFileBuffers(file.value))
+                Fail(L"FlushFileBuffers");
+        }
+        catch (...)
+        {
+            CloseHandle(file.value);
+            file.value = INVALID_HANDLE_VALUE;
+            DeleteFileW(path.c_str());
+            throw;
+        }
         return true;
     }
 }
